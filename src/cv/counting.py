@@ -383,6 +383,7 @@ class ZoneCounter:
                             if event_type == "enter"
                             else "inside->door->outside"
                         ),
+                        "is_staff": bool(trk.get("is_staff", False)),
                     },
                 }
             )

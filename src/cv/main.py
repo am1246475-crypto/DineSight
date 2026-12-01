@@ -27,6 +27,11 @@ Run it from inside the cv/ folder (it imports detection.py, tracking.py, countin
     # all-in-one: entrance count + room count + table occupancy on a single video
     python main.py --mode all --source hall.mp4 --tables-file tables.json --show
 
+    # staff vs customers (draw an exclusive staff-only area + optional customer queue)
+    python main.py --mode room --source hall.mp4 --show --staff-debug \
+        --staff-zone "0.47,0.0;0.69,0.0;0.69,0.24;0.47,0.24" \
+        --customer-zone "0.47,0.24;0.72,0.24;0.72,0.38;0.47,0.38"
+
     # RTSP camera (or the local MediaMTX test stream), send events to the backend
     python main.py --source rtsp://localhost:8554/entrance --camera-id entrance \
                    --api-url http://localhost:8000/events --frame-skip 2
@@ -51,6 +56,7 @@ import numpy as np
 from counting import DEFAULT_DOOR, DEFAULT_INSIDE, DEFAULT_OUTSIDE, ZoneCounter, parse_polygon
 from detection import detect, load_model
 from room_count import DEFAULT_ROOM, RoomCounter, load_room_file
+from staff import StaffClassifier, UniformColor, annotate as annotate_staff, parse_polygon as parse_staff_polygon
 from tables import TableMonitor, load_tables_file, parse_table
 from tracking import Tracker
 
@@ -512,6 +518,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--imgsz", type=int, default=640, help="detector input size")
     p.add_argument("--device", default=None, help="device for the tracker (auto if omitted)")
     p.add_argument("--with-reid", action="store_true", help="enable appearance Re-ID in the tracker (slower)")
+    p.add_argument("--staff-zone", default=None, help="staff-only zone polygon: 'x1,y1;x2,y2;...' normalized 0..1 (behind the bar / kitchen door)")
+    p.add_argument("--customer-zone", default=None, help="customer queue polygon (overlaps staff zone, e.g. counter front); presence there never counts as staff evidence")
+    p.add_argument("--uniform", default=None, help="staff uniform HSV range: 'h_lo,h_hi,s_min,v_min'")
+    p.add_argument("--staff-min-seconds", type=float, default=2.0, help="seconds of observation before classifying staff")
+    p.add_argument("--staff-zone-dwell", type=float, default=3.0, help="seconds spent in the staff zone before marking staff")
+    p.add_argument("--staff-zone-visits", type=int, default=1, help="separate confirmed zone visits required (raise to 2 for ambiguous zones)")
+    p.add_argument("--staff-sticky", action=argparse.BooleanOptionalAction, default=True, help="keep the staff label after leaving the zone (default: on)")
+    p.add_argument("--staff-learn", action=argparse.BooleanOptionalAction, default=True, help="learn the uniform appearance from zone-confirmed staff (default: on)")
+    p.add_argument("--staff-learn-similarity", type=float, default=0.85, help="appearance similarity needed to inherit a learned staff uniform (0-1)")
+    p.add_argument("--staff-color-ratio", type=float, default=0.6, help="fraction of samples that must match --uniform")
+    p.add_argument("--staff-debug", action="store_true", help="print why a track was classified as staff")
     p.add_argument("--frame-skip", type=int, default=1, help="process every Nth frame (1 = all)")
     p.add_argument("--api-url", default=None, help="e.g. http://localhost:8000/events (omit = dry run)")
     p.add_argument("--kafka-broker", default=None, help="Kafka broker address (e.g. localhost:9092) to stream events via Kafka")
@@ -592,6 +609,29 @@ def main() -> None:
     print("[init] loading detector ...")
     load_model(args.weights)
     tracker = Tracker(device=args.device, with_reid=args.with_reid)
+    staff_clf: Optional[StaffClassifier] = None
+    if args.staff_zone or args.uniform:
+        staff_clf = StaffClassifier(
+            staff_zone=parse_staff_polygon(args.staff_zone) if args.staff_zone else None,
+            customer_zone=parse_staff_polygon(args.customer_zone) if args.customer_zone else None,
+            uniform=UniformColor.parse(args.uniform) if args.uniform else None,
+            min_seconds=args.staff_min_seconds,
+            zone_dwell_s=args.staff_zone_dwell,
+            zone_min_visits=args.staff_zone_visits,
+            uniform_ratio=args.staff_color_ratio,
+            learn_uniform=args.staff_learn,
+            learn_similarity=args.staff_learn_similarity,
+            sticky=args.staff_sticky,
+            debug=args.staff_debug,
+        )
+        print(
+            f"[init] staff classifier active (zone={'yes' if args.staff_zone else 'no'}, "
+            f"customer_zone={'yes' if args.customer_zone else 'no'}, "
+            f"uniform={'yes' if args.uniform else 'no'}, min_seconds={args.staff_min_seconds}s, "
+            f"zone_dwell={args.staff_zone_dwell}s, visits={args.staff_zone_visits}, "
+            f"sticky={'yes' if args.staff_sticky else 'no'}, "
+            f"learn={'yes' if args.staff_learn else 'no'})"
+        )
     sender = EventSender(
         args.api_url,
         args.events_file or None,
@@ -644,6 +684,8 @@ def main() -> None:
             dets = detect(frame, conf=args.conf, imgsz=args.imgsz)       # Contract 1
             tracks = tracker.update(dets, frame)                         # Contract 2 (CV-2 order: dets, frame)
             ts = time.time() if source.is_stream else idx / source.fps     # seconds (video time for files)
+            if staff_clf is not None:
+                tracks = staff_clf.update(tracks, frame, ts)
             new_events = []
             if args.mode == "all":
                 if counter is not None:
@@ -683,6 +725,13 @@ def main() -> None:
                     draw_room_overlay(frame, tracks, room, fps_ema)
                 else:
                     draw_overlay(frame, tracks, counter, fps_ema)
+                if staff_clf is not None:
+                    annotate_staff(
+                        frame,
+                        tracks,
+                        zone=staff_clf.staff_zone,
+                        customer_zone=staff_clf.customer_zone,
+                    )
                 if args.out_video:
                     if writer is None:
                         h, w = frame.shape[:2]
