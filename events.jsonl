@@ -113,3 +113,41 @@
 {"camera_id": "wide", "track_id": null, "event_type": "table_free", "timestamp": "2026-11-26T16:46:24.876Z", "meta": {"table_id": "T1", "people": 0, "video_s": 29.8}}
 {"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-11-26T16:47:11.310Z", "meta": {"people": 8}}
 {"camera_id": "wide", "track_id": null, "event_type": "table_occupied", "timestamp": "2026-11-26T16:47:50.263Z", "meta": {"table_id": "T4", "people": 3, "video_s": 37.5}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-01T08:04:35.205Z", "meta": {"people": 2}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_occupied", "timestamp": "2026-12-01T08:05:06.084Z", "meta": {"table_id": "T1", "people": 1, "video_s": 6.8}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-01T08:06:25.640Z", "meta": {"people": 5}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_occupied", "timestamp": "2026-12-01T08:06:44.503Z", "meta": {"table_id": "T3", "people": 2, "video_s": 15.7}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-01T08:08:16.342Z", "meta": {"people": 4}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_free", "timestamp": "2026-12-01T08:09:20.895Z", "meta": {"table_id": "T1", "people": 0, "video_s": 29.8}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-01T08:10:06.997Z", "meta": {"people": 8}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_occupied", "timestamp": "2026-12-01T08:10:45.762Z", "meta": {"table_id": "T4", "people": 3, "video_s": 37.5}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-01T08:15:52.187Z", "meta": {"people": 2}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_occupied", "timestamp": "2026-12-01T08:16:23.069Z", "meta": {"table_id": "T1", "people": 1, "video_s": 6.8}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-01T08:17:42.583Z", "meta": {"people": 5}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_occupied", "timestamp": "2026-12-01T08:18:01.402Z", "meta": {"table_id": "T3", "people": 2, "video_s": 15.7}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-01T08:19:33.181Z", "meta": {"people": 4}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_free", "timestamp": "2026-12-01T08:20:37.641Z", "meta": {"table_id": "T1", "people": 0, "video_s": 29.8}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-01T08:21:23.658Z", "meta": {"people": 8}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_occupied", "timestamp": "2026-12-01T08:22:02.332Z", "meta": {"table_id": "T4", "people": 3, "video_s": 37.5}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-01T08:25:40.715Z", "meta": {"people": 2}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_occupied", "timestamp": "2026-12-01T08:26:11.696Z", "meta": {"table_id": "T1", "people": 1, "video_s": 6.8}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-01T08:27:31.416Z", "meta": {"people": 5}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_occupied", "timestamp": "2026-12-01T08:27:50.248Z", "meta": {"table_id": "T3", "people": 2, "video_s": 15.7}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-01T08:29:22.785Z", "meta": {"people": 4}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_free", "timestamp": "2026-12-01T08:30:27.863Z", "meta": {"table_id": "T1", "people": 0, "video_s": 29.8}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-01T08:31:14.257Z", "meta": {"people": 8}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_occupied", "timestamp": "2026-12-01T08:31:53.170Z", "meta": {"table_id": "T4", "people": 3, "video_s": 37.5}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-01T08:46:36.678Z", "meta": {"people": 2}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_occupied", "timestamp": "2026-12-01T08:47:07.773Z", "meta": {"table_id": "T1", "people": 1, "video_s": 6.8}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-01T08:48:27.740Z", "meta": {"people": 5}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_occupied", "timestamp": "2026-12-01T08:48:46.600Z", "meta": {"table_id": "T3", "people": 2, "video_s": 15.7}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-01T08:50:18.758Z", "meta": {"people": 4}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_free", "timestamp": "2026-12-01T08:51:23.600Z", "meta": {"table_id": "T1", "people": 0, "video_s": 29.8}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-01T11:04:53.682Z", "meta": {"people": 2}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_occupied", "timestamp": "2026-12-01T11:05:00.392Z", "meta": {"table_id": "T1", "people": 1, "video_s": 6.8}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-01T11:05:17.631Z", "meta": {"people": 5}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_occupied", "timestamp": "2026-12-01T11:05:21.998Z", "meta": {"table_id": "T3", "people": 2, "video_s": 15.8}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-01T11:05:41.489Z", "meta": {"people": 4}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_free", "timestamp": "2026-12-01T11:05:55.534Z", "meta": {"table_id": "T1", "people": 0, "video_s": 29.8}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-01T11:06:05.803Z", "meta": {"people": 8}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_occupied", "timestamp": "2026-12-01T11:06:14.714Z", "meta": {"table_id": "T4", "people": 3, "video_s": 37.7}}
