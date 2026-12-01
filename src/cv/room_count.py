@@ -132,11 +132,11 @@ class RoomCounter:
         poly = self._pixel_poly(width, height)
         out: List[Any] = []
         for t in tracks:
-            if "bbox" not in t:
+             if "bbox" not in t or bool(t.get("is_staff", False)):
                 continue
-            px, py = self._anchor_point(t["bbox"])
-            if cv2.pointPolygonTest(poly, (float(px), float(py)), False) >= 0:
-                out.append(t.get("track_id"))
+             px, py = self._anchor_point(t["bbox"])
+             if cv2.pointPolygonTest(poly, (float(px), float(py)), False) >= 0:
+                 out.append(t.get("track_id"))
         return out
 
     def _count(self, tracks: Sequence[Dict[str, Any]], frame_shape: Sequence[int]) -> int:

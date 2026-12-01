@@ -1,33 +1,17 @@
+
 """
 cv/counting.py
 
 Real-time Entry/Exit Counting using Polygon Zones.
-
-Input:
-[
-    {
-        "track_id": 5,
-        "bbox": [x1, y1, x2, y2],
-        "conf": 0.9
-    }
-]
-
-Output:
-[
-    {
-        "camera_id": "entrance",
-        "track_id": 5,
-        "event_type": "enter",
-        "timestamp": "...",
-        "meta": {...}
-    }
-]
 
 Zones:
     outside -> door -> inside = enter
     inside -> door -> outside = exit
 
 All polygon coordinates are normalized (0..1).
+
+Staff tracks are still tracked and their states are updated,
+but staff are excluded from customer entry/exit statistics.
 """
 
 from __future__ import annotations
@@ -43,6 +27,7 @@ import numpy as np
 
 Point = Tuple[float, float]
 Polygon = List[Point]
+
 
 # --------------------------------------------------
 # Default polygons: REPLACE WITH REAL CAMERA COORDS
@@ -84,12 +69,12 @@ def parse_polygon(text: str) -> Polygon:
 
     Coordinates must be normalized between 0 and 1.
     """
-
     try:
         points = []
 
         for item in text.split(";"):
             x, y = map(float, item.split(","))
+
             if not (0 <= x <= 1 and 0 <= y <= 1):
                 raise ValueError
 
@@ -218,8 +203,10 @@ class ZoneCounter:
         state: Dict[str, Any],
         detected_zone: Optional[str],
     ) -> Optional[Tuple[Optional[str], str]]:
-        """Returns (previous_zone, new_zone) once a zone change has been
-        seen for `stable_frames` frames in a row, otherwise None."""
+        """
+        Returns (previous_zone, new_zone) once a zone change
+        has been seen for stable_frames consecutive frames.
+        """
 
         if detected_zone is None:
             state["candidate_zone"] = None
@@ -232,16 +219,13 @@ class ZoneCounter:
             return None
 
         if detected_zone != state["candidate_zone"]:
-
             state["candidate_zone"] = detected_zone
             state["candidate_frames"] = 1
-
         else:
             state["candidate_frames"] += 1
 
-        # FIX: this block was indented inside the `else:` above, so it was
-        # skipped on the first frame (stable_frames=1 needed 2 frames).
         if state["candidate_frames"] >= self.stable_frames:
+
             previous = state["stable_zone"]
 
             state["stable_zone"] = detected_zone
@@ -258,20 +242,24 @@ class ZoneCounter:
 
     def _handle_transition(
         self,
-        track_id,
-        state,
-        old_zone,
-        new_zone,
-    ):
+        track_id: int,
+        state: Dict[str, Any],
+        old_zone: Optional[str],
+        new_zone: str,
+    ) -> Optional[str]:
+
         origin = state["origin_zone"]
 
         if new_zone == "door":
+
             if old_zone in ("outside", "inside"):
                 state["origin_zone"] = old_zone
                 state["door_started_frame"] = self._frame_no
+
             return None
 
         if old_zone == "door":
+
             state["origin_zone"] = None
             state["door_started_frame"] = None
 
@@ -311,6 +299,7 @@ class ZoneCounter:
                 continue
 
             tid = int(trk["track_id"])
+            is_staff = bool(trk.get("is_staff", False))
 
             point = self._anchor_point(trk["bbox"])
 
@@ -320,6 +309,7 @@ class ZoneCounter:
                 height,
             )
 
+            # Keep state for every track, including staff.
             state = self._state.setdefault(
                 tid,
                 self._new_state(),
@@ -345,11 +335,9 @@ class ZoneCounter:
             if transition is None:
                 continue
 
-            # FIX: _stabilize_zone returns (old_zone, new_zone) and
-            # _handle_transition needs both. The old call passed only
-            # 3 arguments, which raised TypeError on the first zone change.
             old_zone, new_zone = transition
 
+            # Update crossing state for staff and customers alike.
             event_type = self._handle_transition(
                 tid,
                 state,
@@ -358,6 +346,11 @@ class ZoneCounter:
             )
 
             if event_type is None:
+                continue
+
+            # Staff are tracked, but excluded from customer counts
+            # and customer entry/exit events.
+            if is_staff:
                 continue
 
             if event_type == "enter":
@@ -383,7 +376,7 @@ class ZoneCounter:
                             if event_type == "enter"
                             else "inside->door->outside"
                         ),
-                        "is_staff": bool(trk.get("is_staff", False)),
+                        "is_staff": False,
                     },
                 }
             )
@@ -492,7 +485,11 @@ if __name__ == "__main__":
         default=DEFAULT_INSIDE,
     )
 
-    ap.add_argument("--anchor", choices=["bottom", "center"], default="bottom")
+    ap.add_argument(
+        "--anchor",
+        choices=["bottom", "center"],
+        default="bottom",
+    )
     ap.add_argument("--stable-frames", type=int, default=3)
     ap.add_argument("--door-timeout", type=int, default=90)
     ap.add_argument("--camera-id", default="entrance")

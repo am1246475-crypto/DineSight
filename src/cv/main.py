@@ -59,6 +59,7 @@ from room_count import DEFAULT_ROOM, RoomCounter, load_room_file
 from staff import StaffClassifier, UniformColor, annotate as annotate_staff, parse_polygon as parse_staff_polygon
 from tables import TableMonitor, load_tables_file, parse_table
 from tracking import Tracker
+from heatmap import HeatmapAggregator
 
 import sys
 from pathlib import Path
@@ -609,6 +610,7 @@ def main() -> None:
     print("[init] loading detector ...")
     load_model(args.weights)
     tracker = Tracker(device=args.device, with_reid=args.with_reid)
+    heatmap = HeatmapAggregator(camera_id=args.camera_id)
     staff_clf: Optional[StaffClassifier] = None
     if args.staff_zone or args.uniform:
         staff_clf = StaffClassifier(
@@ -687,6 +689,18 @@ def main() -> None:
             if staff_clf is not None:
                 tracks = staff_clf.update(tracks, frame, ts)
             new_events = []
+
+            frame_height, frame_width = frame.shape[:2]
+
+            # Heatmap receives the same tracked people (including is_staff metadata)
+            # that are passed to the downstream CV analyzers.
+            heatmap.update_tracks(tracks, frame_width, frame_height)
+            heatmap_event = heatmap.process_window(ts)
+            if heatmap_event is not None:
+                new_events.append(heatmap_event)
+
+            # Append analyzer events; do not replace new_events, otherwise a
+            # Heatmap event created above would be lost in single-analyzer modes.
             if args.mode == "all":
                 if counter is not None:
                     new_events.extend(counter.update(tracks, frame.shape, frame_idx=idx))
@@ -695,22 +709,45 @@ def main() -> None:
                 if room is not None:
                     new_events.extend(room.update(tracks, frame.shape, ts))
             elif monitor is not None:
-                new_events = monitor.update(tracks, frame.shape, ts)
+                new_events.extend(monitor.update(tracks, frame.shape, ts))
             elif room is not None:
-                new_events = room.update(tracks, frame.shape, ts)
-            else:
-                new_events = counter.update(tracks, frame.shape, frame_idx=idx)   # Contract 3
+                new_events.extend(room.update(tracks, frame.shape, ts))
+            elif counter is not None:
+                new_events.extend(counter.update(tracks, frame.shape, frame_idx=idx))  # Contract 3
+
             for ev in new_events:
                 sender.send(ev)
                 et = ev.get("event_type", "")
-                if et == "room_count":
-                    print(f"[event] {et:14s} people={ev['meta']['people']}  (video {ts:.1f}s)")
+                meta = ev.get("meta") or {}
+
+                if et == "heatmap":
+                    cells = meta.get("cells", [])
+                    total_visits = sum(cell[2] for cell in cells if len(cell) >= 3)
+                    print(
+                        f"[event] heatmap       cells={len(cells)} "
+                        f"visits={total_visits}  (video {ts:.1f}s)"
+                    )
+                elif et == "room_count":
+                    print(f"[event] {et:14s} people={meta.get('people')}  (video {ts:.1f}s)")
                 elif et in ("table_occupied", "table_free"):
-                    print(f"[event] {ev['event_type']:14s} table={ev['meta']['table_id']}  "
-                          f"people={ev['meta']['people']}  (video {ev['meta']['video_s']}s)")
+                    print(
+                        f"[event] {et:14s} table={meta.get('table_id')}  "
+                        f"people={meta.get('people')}  (video {meta.get('video_s', ts)}s)"
+                    )
+                elif et in ("enter", "exit"):
+                    if counter is not None:
+                        print(
+                            f"[event] {et:14s} track={ev.get('track_id')}  "
+                            f"({meta.get('transition', et)})  "
+                            f"IN={counter.entered} OUT={counter.exited}"
+                        )
+                    else:
+                        print(
+                            f"[event] {et:14s} track={ev.get('track_id')}  "
+                            f"({meta.get('transition', et)})"
+                        )
                 else:
-                    print(f"[event] {ev['event_type']:5s} track={ev['track_id']}  "
-                          f"({ev['meta']['transition']})  IN={counter.entered} OUT={counter.exited}")
+                    print(f"[event] {et or 'unknown':14s} track={ev.get('track_id')}")
 
             dt = time.time() - t0
             inst = 1.0 / dt if dt > 0 else 0.0

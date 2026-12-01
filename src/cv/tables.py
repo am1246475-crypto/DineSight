@@ -160,7 +160,11 @@ class TableMonitor:
         """Feed one frame. `ts` is the time in seconds. Returns the events created by this frame."""
         height, width = int(frame_shape[0]), int(frame_shape[1])
         polys = self._pixel_polys(width, height)
-        points = [self._anchor_point(t["bbox"]) for t in tracks if "bbox" in t]
+        points = [
+    self._anchor_point(t["bbox"])
+    for t in tracks
+    if "bbox" in t and not bool(t.get("is_staff", False))
+]
 
         events: List[Dict[str, Any]] = []
         for name, poly in polys.items():
