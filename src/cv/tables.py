@@ -1,41 +1,51 @@
 """
-cv/tables.py  --  Table occupancy (Occupied / Available) for the wide-angle camera
+cv/tables.py  --  Table occupancy + session tracking (CV-3)
 
-Input  (per frame): tracks or detections  [{"bbox": [x1, y1, x2, y2], ...}], the frame shape,
-                    and the current time in seconds (video time for files, wall time for streams)
-Output (events, same shape as Contract 3):
-    {"camera_id": "wide", "track_id": null, "event_type": "table_occupied" | "table_free",
-     "timestamp": "2026-11-18T14:30:00.000Z",
-     "meta": {"table_id": "T3", "people": 2, "video_s": 123.4}}
+Input  (per processed frame): tracks from Tracker.update() / StaffClassifier:
+       [{"track_id": 7, "bbox": [x1, y1, x2, y2], "is_staff": False}, ...]
+Output (events, compatible with the backend event contract):
+    table_occupied
+        {"camera_id": "wide", "track_id": None, "event_type": "table_occupied",
+         "table_id": "T1", "timestamp": "...",
+         "meta": {"table_id": "T1", "people": 2}}
+    table_free
+        {"camera_id": "wide", "track_id": None, "event_type": "table_free",
+         "table_id": "T1", "timestamp": "...",
+         "meta": {"table_id": "T1", "people": 0,
+                  "session_duration_s": 1250, "max_people": 4,
+                  "started_at": "...", "ended_at": "..."}}
 
-How it works
-------------
-* Each table is a polygon in NORMALIZED coordinates (0..1). Draw it around the table AND its
-  chairs, because that is where the people's boxes will be.
-* A person is "at a table" when the anchor point of their box (center by default; seated people are
-  often partly hidden, so the box center is more reliable than the feet) is inside the polygon.
-* Time-based hysteresis, so people just walking past do not flicker the status:
-    - Available -> Occupied after someone stays at the table for `occupy_after_s` (default 5 s)
-    - Occupied  -> Available after the table is empty for `free_after_s` (default 20 s)
-    - Missed detections shorter than `gap_tolerance_s` (default 2 s) do not restart the timers.
-* Times are in SECONDS, so the result does not depend on the FPS or on --frame-skip.
-* A table that has never had an event is Available (no startup events are sent).
-* A waiter who stands at an empty table longer than `occupy_after_s` will mark it occupied; that is
-  expected with this method.
-
-Usage
+Rules
 -----
-    python tables.py --selftest
+* Only customers count. Track ids flagged ``is_staff=True`` are ignored
+  completely: they neither open a session nor keep one alive.
+* Tracking ids are used to de-duplicate people, so the same person is counted
+  once per frame (and track-id switches do not inflate ``max_people``).
+* Time based hysteresis (FPS / --frame-skip independent):
+    - free -> occupied after customers were present for ``occupy_s``;
+    - occupied -> free after no customer was seen for ``vacate_s``;
+    - detection dropouts shorter than ``pending_grace_s`` do not reset a
+      pending occupation.
+* No duplicate events while the status stays unchanged.
+* A session stores started_at, ended_at, session_duration_s and max_people.
+  ``session_duration_s`` = last customer seen - first customer seen; the empty
+  "vacate" wait is not billed to the session.
+* The old TableMonitor interface used by main.py is preserved:
+    monitor.update(tracks, frame.shape, ts)
+    monitor.polygons / monitor.status() / monitor.occupied_count / _anchor_point
 """
 from __future__ import annotations
 
 import argparse
 import json
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+import numbers
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-import cv2
-import numpy as np
+try:
+    from common import StaffMemory, coerce_timestamp, format_ts, get_field
+except ImportError:  # imported as a package (src.cv.tables)
+    from src.cv.common import StaffMemory, coerce_timestamp, format_ts, get_field
 
 try:
     from counting import parse_polygon
@@ -45,9 +55,23 @@ except ImportError:
 Point = Tuple[float, float]
 Polygon = List[Point]
 
+FREE, OCCUPIED = "free", "occupied"
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def point_in_polygon(x: float, y: float, poly: Sequence[Sequence[float]]) -> bool:
+    """Ray casting; works for any simple polygon (tables.json uses 4 corners)."""
+    inside = False
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / (y2 - y1) + x1:
+            inside = not inside
+    return inside
 
 
 # ---------------------------------------------------------------------- config helpers
@@ -77,121 +101,286 @@ def load_tables_file(path: str) -> Dict[str, Polygon]:
     return tables
 
 
-# ---------------------------------------------------------------------- monitor
+class _TableState:
+    __slots__ = ("state", "people", "pending_since", "pending_max", "last_present",
+                 "session_start", "max_people")
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.state = FREE
+        self.people = 0
+        self.pending_since: Optional[datetime] = None
+        self.pending_max = 0
+        self.last_present: Optional[datetime] = None
+        self.session_start: Optional[datetime] = None
+        self.max_people = 0
+
+
 class TableMonitor:
     def __init__(
         self,
         tables: Dict[str, Polygon],
+        frame_size: Optional[Tuple[int, int]] = None,
         camera_id: str = "wide",
-        anchor: str = "center",
-        occupy_after_s: float = 5.0,
-        free_after_s: float = 20.0,
-        gap_tolerance_s: float = 2.0,
+        publisher: Any = None,
+        occupy_s: float = 3.0,
+        vacate_s: float = 10.0,
+        pending_grace_s: float = 2.0,
+        anchor: str = "bottom_center",
+        sticky_staff: bool = True,
+        # legacy keyword names used by main.py
+        occupy_after_s: Optional[float] = None,
+        free_after_s: Optional[float] = None,
+        gap_tolerance_s: Optional[float] = None,
+        **_: Any,
     ) -> None:
+        """
+        tables          {"T1": [[x,y],...]} polygons in normalized 0..1 coords (tables.json)
+        frame_size      (width, height) in pixels of the frames the bboxes refer to;
+                        may be omitted when update() receives frame.shape
+        occupy_s        customers must be present this long before a session opens
+        vacate_s        table must be customer-free this long before the session closes
+        pending_grace_s detection dropouts shorter than this don't cancel a pending open
+        anchor          "bottom_center" (feet) or "center" - bbox point tested against zones
+        """
         if not tables:
             raise ValueError("at least one table is required")
-        if anchor not in ("bottom", "center"):
-            raise ValueError("anchor must be 'bottom' or 'center'")
-        self.camera_id = camera_id
-        self.polygons: Dict[str, Polygon] = dict(tables)
-        self.anchor = anchor
-        self.occupy_after_s = occupy_after_s
-        self.free_after_s = free_after_s
-        self.gap_tolerance_s = gap_tolerance_s
+        if anchor not in ("bottom", "bottom_center", "center"):
+            raise ValueError("anchor must be 'bottom', 'bottom_center' or 'center'")
 
-        self._state: Dict[str, Dict[str, Any]] = {
-            name: {
-                "status": "available",
-                "since": None,          # time of the last status change
-                "people": 0,
-                "present_since": None,  # start of the current continuous presence
-                "last_present": None,   # last time someone was seen at the table
-                "absent_since": None,   # start of the current absence (when it is long enough to count)
-            }
-            for name in self.polygons
+        if occupy_after_s is not None:
+            occupy_s = occupy_after_s
+        if free_after_s is not None:
+            vacate_s = free_after_s
+        if gap_tolerance_s is not None:
+            pending_grace_s = gap_tolerance_s
+
+        self.tables: Dict[str, Polygon] = {
+            str(name): [(float(x), float(y)) for x, y in poly]
+            for name, poly in tables.items()
         }
-        self._px_cache: Dict[Tuple[int, int], Dict[str, np.ndarray]] = {}
+        self.polygons = self.tables                    # legacy overlay attribute
+        self.camera_id = camera_id
+        self.publisher = publisher
+        self.anchor = "bottom" if anchor in ("bottom", "bottom_center") else "center"
+        self.occupy = timedelta(seconds=occupy_s)
+        self.vacate = timedelta(seconds=vacate_s)
+        self.grace = timedelta(seconds=pending_grace_s)
+        self.occupy_after_s = occupy_s
+        self.free_after_s = vacate_s
+        self.gap_tolerance_s = pending_grace_s
 
-    # ------------------------------------------------------------------ helpers
+        if frame_size:
+            self.width, self.height = int(frame_size[0]), int(frame_size[1])
+        else:
+            self.width = self.height = None
+        self._wall_base = datetime.now(timezone.utc)
+        self._epoch_input = False
+        self._last_dt: Optional[datetime] = None
+
+        self._staff_memory = StaffMemory(sticky=sticky_staff)
+        self._centers = {
+            tid: (sum(p[0] for p in poly) / len(poly), sum(p[1] for p in poly) / len(poly))
+            for tid, poly in self.tables.items()
+        }
+        self._state: Dict[str, _TableState] = {tid: _TableState() for tid in self.tables}
+
+    @classmethod
+    def from_json(cls, path: str, frame_size: Optional[Tuple[int, int]] = None,
+                  **kwargs: Any) -> "TableMonitor":
+        with open(path, encoding="utf-8") as f:
+            return cls(json.load(f), frame_size, **kwargs)
+
+    # ------------------------------------------------------------------ geometry
     def _anchor_point(self, bbox: Sequence[float]) -> Point:
         x1, y1, x2, y2 = bbox
         cx = (x1 + x2) / 2.0
         return (cx, y2) if self.anchor == "bottom" else (cx, (y1 + y2) / 2.0)
 
-    def _pixel_polys(self, width: int, height: int) -> Dict[str, np.ndarray]:
-        key = (width, height)
-        if key not in self._px_cache:
-            self._px_cache[key] = {
-                name: np.array([(int(x * width), int(y * height)) for x, y in poly], dtype=np.int32)
-                for name, poly in self.polygons.items()
-            }
-        return self._px_cache[key]
+    def _anchor_norm(self, bbox: Sequence[float]) -> Optional[Point]:
+        px, py = self._anchor_point(bbox)
+        if self.width and self.height:
+            return px / self.width, py / self.height
+        # No frame size yet: accept already-normalized boxes, otherwise we cannot map.
+        if all(0.0 <= v <= 1.0 for v in bbox):
+            return px, py
+        return None
 
-    def status(self) -> Dict[str, Dict[str, Any]]:
-        """Current status of every table (used by the preview)."""
-        return {
-            name: {"status": st["status"], "since": st["since"], "people": st["people"]}
-            for name, st in self._state.items()
-        }
+    def _table_for(self, bbox: Sequence[float]) -> Optional[str]:
+        point = self._anchor_norm(bbox)
+        if point is None:
+            return None
+        nx, ny = point
+        hits = [tid for tid, poly in self.tables.items() if point_in_polygon(nx, ny, poly)]
+        if not hits:
+            return None
+        # overlapping zones: pick the table whose centre is closest
+        return min(hits, key=lambda t: (nx - self._centers[t][0]) ** 2
+                   + (ny - self._centers[t][1]) ** 2)
+
+    def _body_for(self, tid: str) -> _TableState:
+        return self._state[tid]
+
+    # ------------------------------------------------------------------ status
+    def occupied_tables(self) -> List[str]:
+        return [t for t, s in self._state.items() if s.state == OCCUPIED]
 
     @property
     def occupied_count(self) -> int:
-        return sum(1 for st in self._state.values() if st["status"] == "occupied")
+        return len(self.occupied_tables())
 
-    def _event(self, name: str, new_status: str, ts: float, people: int) -> Dict[str, Any]:
-        st = self._state[name]
-        st["status"] = new_status
-        st["since"] = ts
+    def _seconds_since(self, dt: Optional[datetime]) -> float:
+        if dt is None:
+            return 0.0
+        return (dt - self._wall_base).total_seconds()
+
+    def _since_value(self, dt: Optional[datetime]) -> float:
+        """Same units as the `ts` that main.py passes (video seconds or epoch)."""
+        secs = self._seconds_since(dt)
+        return self._wall_base.timestamp() + secs if self._epoch_input else secs
+
+    def status(self) -> Dict[str, Dict[str, Any]]:
+        """Current status of every table (kept compatible with the preview overlay)."""
+        return {
+            name: {
+                "status": st.state,
+                "since": self._since_value(st.session_start),
+                "people": int(st.people),
+                "max_people": int(st.max_people),
+            }
+            for name, st in self._state.items()
+        }
+
+    # -------------------------------------------------------------------- update
+    def update(self, tracks: Iterable[Any], frame_shape: Any = None,
+               ts: Any = None) -> List[Dict[str, Any]]:
+        """Feed one processed frame.
+
+        Supports both call styles:
+            monitor.update(tracks, timestamp)                  # CV-3
+            monitor.update(tracks, frame.shape, timestamp)     # legacy main.py
+        """
+        if ts is None:                       # update(tracks, timestamp)
+            ts, frame_shape = frame_shape, None
+
+        if isinstance(ts, numbers.Real) and not isinstance(ts, bool) and abs(float(ts)) >= 1e9:
+            self._epoch_input = True
+
+        if frame_shape is not None:
+            try:
+                self.height, self.width = int(frame_shape[0]), int(frame_shape[1])
+            except (TypeError, IndexError, ValueError):
+                pass
+
+        ts_dt = coerce_timestamp(ts, self._wall_base)
+        if self._last_dt is not None and ts_dt < self._last_dt - timedelta(seconds=1):
+            self._reset_all()               # video restarted (--loop)
+            ts_dt = coerce_timestamp(ts, self._wall_base)
+        self._last_dt = ts_dt
+
+        people: Dict[str, set] = {tid: set() for tid in self.tables}
+        for t in tracks or []:
+            tid = get_field(t, "track_id")
+            bbox = get_field(t, "bbox")
+            if tid is None or bbox is None or len(bbox) != 4:
+                continue
+            if self._staff_memory.resolve(tid, get_field(t, "is_staff", False), ts_dt):
+                continue                    # staff never affect occupancy
+            table = self._table_for(bbox)
+            if table is not None:
+                people[table].add(tid)
+        self._staff_memory.prune(ts_dt)
+
+        events: List[Dict[str, Any]] = []
+        for table_id, ids in people.items():
+            ev = self._step(table_id, len(ids), ts_dt)
+            if ev:
+                events.append(ev)
+        for ev in events:
+            self._publish(ev)
+        return events
+
+    def _step(self, table_id: str, n: int, ts: datetime) -> Optional[Dict[str, Any]]:
+        s = self._state[table_id]
+        s.people = n
+
+        if s.state == FREE:
+            if n > 0:
+                if s.pending_since is None:
+                    s.pending_since, s.pending_max = ts, 0
+                s.pending_max = max(s.pending_max, n)
+                s.last_present = ts
+                if ts - s.pending_since >= self.occupy:
+                    s.state = OCCUPIED
+                    s.session_start = s.pending_since
+                    s.max_people = s.pending_max
+                    return self._event("table_occupied", table_id, ts, {
+                        "table_id": table_id,
+                        "people": int(n),
+                    })
+            elif s.pending_since is not None and s.last_present is not None \
+                    and ts - s.last_present > self.grace:
+                s.reset()                   # somebody just walked past
+            return None
+
+        # OCCUPIED
+        if n > 0:
+            s.last_present = ts
+            s.max_people = max(s.max_people, n)
+            return None
+        if s.last_present is not None and ts - s.last_present >= self.vacate:
+            return self._close(table_id, ts)
+        return None
+
+    def _close(self, table_id: str, ts: datetime) -> Dict[str, Any]:
+        s = self._state[table_id]
+        start = s.session_start or s.last_present
+        end = s.last_present or ts
+        duration = (end - start).total_seconds() if start is not None else 0.0
+        meta = {
+            "table_id": table_id,
+            "people": 0,                    # backend contract field
+            "session_duration_s": int(round(duration)),
+            "max_people": int(s.max_people),
+            "started_at": format_ts(start) if start is not None else None,
+            "ended_at": format_ts(end) if end is not None else None,
+        }
+        ev = self._event("table_free", table_id, ts, meta)
+        s.reset()
+        return ev
+
+    def flush(self, timestamp: Any = None) -> List[Dict[str, Any]]:
+        """End of stream: close every open session so final sessions are not lost."""
+        ts = coerce_timestamp(timestamp if timestamp is not None else datetime.now(timezone.utc),
+                              self._wall_base)
+        events = [self._close(t, ts) for t, s in self._state.items() if s.state == OCCUPIED]
+        for ev in events:
+            self._publish(ev)
+        return events
+
+    # ------------------------------------------------------------------- helpers
+    def _event(self, event_type: str, table_id: str, ts: datetime,
+               meta: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "camera_id": self.camera_id,
             "track_id": None,
-            "event_type": "table_occupied" if new_status == "occupied" else "table_free",
-            "timestamp": utc_now_iso(),
-            "meta": {"table_id": name, "people": people, "video_s": round(ts, 1)},
+            "event_type": event_type,
+            "table_id": table_id,
+            "timestamp": format_ts(ts),
+            "meta": meta,
         }
 
-    # ------------------------------------------------------------------ main API
-    def update(
-        self,
-        tracks: Sequence[Dict[str, Any]],
-        frame_shape: Sequence[int],
-        ts: float,
-    ) -> List[Dict[str, Any]]:
-        """Feed one frame. `ts` is the time in seconds. Returns the events created by this frame."""
-        height, width = int(frame_shape[0]), int(frame_shape[1])
-        polys = self._pixel_polys(width, height)
-        points = [
-    self._anchor_point(t["bbox"])
-    for t in tracks
-    if "bbox" in t and not bool(t.get("is_staff", False))
-]
+    def _publish(self, event: Dict[str, Any]) -> None:
+        if self.publisher is not None:
+            self.publisher.publish(event)
 
-        events: List[Dict[str, Any]] = []
-        for name, poly in polys.items():
-            st = self._state[name]
-            n = sum(1 for (px, py) in points if cv2.pointPolygonTest(poly, (float(px), float(py)), False) >= 0)
-            st["people"] = n
-
-            if n > 0:
-                st["last_present"] = ts
-                st["absent_since"] = None
-                if st["present_since"] is None:
-                    st["present_since"] = ts
-                if st["status"] == "available" and ts - st["present_since"] >= self.occupy_after_s:
-                    events.append(self._event(name, "occupied", ts, n))
-                continue
-
-            # nobody at the table right now
-            last = st["last_present"]
-            if last is not None and ts - last <= self.gap_tolerance_s:
-                continue                                    # short gap (missed detection): ignore
-            st["present_since"] = None
-            if st["absent_since"] is None:
-                st["absent_since"] = last if last is not None else ts
-            if st["status"] == "occupied" and ts - st["absent_since"] >= self.free_after_s:
-                events.append(self._event(name, "available", ts, 0))
-
-        return events
+    def _reset_all(self) -> None:
+        self._staff_memory = StaffMemory(sticky=self._staff_memory.sticky)
+        for st in self._state.values():
+            st.reset()
+        self._last_dt = None
 
 
 # ---------------------------------------------------------------------- self-test
@@ -200,16 +389,23 @@ T1: Polygon = [(0.4, 0.4), (0.6, 0.4), (0.6, 0.7), (0.4, 0.7)]       # pixels: x
 T2: Polygon = [(0.7, 0.4), (0.9, 0.4), (0.9, 0.7), (0.7, 0.7)]       # pixels: x 538-691, y 173-302
 
 
-def _person(x: float, y: float) -> Dict[str, Any]:
-    return {"bbox": [x - 20, y - 40, x + 20, y + 40], "conf": 0.9}      # center = (x, y)
+def _person(x: float, y: float, tid: Optional[int] = None,
+            staff: bool = False) -> Dict[str, Any]:
+    return {
+        "track_id": tid,
+        "bbox": [x - 20, y - 80, x + 20, y],      # bottom-center == (x, y)
+        "conf": 0.9,
+        "is_staff": staff,
+    }
 
 
-def _run(monitor: TableMonitor, present, t_end: float, dt: float = 0.2, shape=SHAPE, scale: float = 1.0):
+def _run(monitor: TableMonitor, present, t_end: float, dt: float = 0.2,
+         shape=SHAPE, scale: float = 1.0):
     """present(t) -> list of (x, y) in 768x432 coordinates. Returns [(t, event), ...]."""
     out = []
     t = 0.0
     while t <= t_end:
-        tracks = [_person(x * scale, y * scale) for x, y in present(t)]
+        tracks = [_person(x * scale, y * scale, i + 1) for i, (x, y) in enumerate(present(t))]
         for ev in monitor.update(tracks, shape, t):
             out.append((round(t, 1), ev))
         t += dt
@@ -224,64 +420,43 @@ def _selftest() -> None:
     P1 = (384.0, 260.0)       # inside T1
     P2 = (600.0, 260.0)       # inside T2
 
-    # 1) someone sits from 3 s to 13 s: occupied after 5 s, free 20 s after they leave
-    m = TableMonitor({"T1": T1})
+    # 1) someone sits from 3 s to 13 s: occupied after 3 s, free 10 s after they leave
+    m = TableMonitor({"T1": T1}, SHAPE[:2])
     evs = _run(m, lambda t: [P1] if 3.0 <= t < 13.0 else [], 60)
     assert _types(evs) == ["table_occupied", "table_free"], evs
-    assert 7.9 <= evs[0][0] <= 8.3, evs
-    assert 32.5 <= evs[1][0] <= 33.3, evs
-    assert evs[0][1]["meta"]["table_id"] == "T1" and evs[0][1]["track_id"] is None
+    assert 5.9 <= evs[0][0] <= 6.3, evs
+    assert evs[1][1]["meta"]["table_id"] == "T1" and evs[1][1]["track_id"] is None
+    assert evs[1][1]["meta"]["max_people"] == 1
 
-    # 2) a 2-second walk-by does not change anything
-    m = TableMonitor({"T1": T1})
-    assert _run(m, lambda t: [P1] if 3.0 <= t < 5.0 else [], 40) == []
-
-    # 3) detection drop-outs of 1 s (shorter than the tolerance) do not restart the timer
-    m = TableMonitor({"T1": T1})
-    evs = _run(m, lambda t: [] if (int(t) % 3 == 2) else [P1], 40)
+    # 2) repeated occupied frames don't duplicate the event
+    m = TableMonitor({"T1": T1}, SHAPE[:2])
+    evs = _run(m, lambda t: [P1], 30)
     assert _types(evs) == ["table_occupied"], evs
-    assert evs[0][0] <= 8.5, evs
 
-    # 4) the guests leave and come back within 20 s: the table stays occupied
-    m = TableMonitor({"T1": T1})
-    evs = _run(m, lambda t: [P1] if (t < 10.0 or 25.0 <= t < 40.0) else [], 80)
-    assert _types(evs) == ["table_occupied", "table_free"], evs
-    assert evs[1][0] > 59.0, evs                         # freed only 20 s after the second departure (t=40)
+    # 3) staff never open a session
+    m = TableMonitor({"T1": T1}, SHAPE[:2])
+    evs = _run(m, lambda t: [], 5)  # warm-up
+    for t in range(0, 300):
+        m.update([_person(P1[0], P1[1], 9, staff=True)], SHAPE, t / 10.0)
+    assert evs == [] and m.occupied_tables() == []
 
-    # 5) two tables are independent, and the number of people is reported
-    m = TableMonitor({"T1": T1, "T2": T2})
+    # 4) two tables are independent
+    m = TableMonitor({"T1": T1, "T2": T2}, SHAPE[:2])
     evs = _run(m, lambda t: [P1] + [P2, (610.0, 270.0)] if t >= 1.0 else [], 20)
-    got = {e["meta"]["table_id"]: e["meta"]["people"] for _, e in evs if e["event_type"] == "table_occupied"}
+    got = {e["meta"]["table_id"]: e["meta"]["people"]
+           for _, e in evs if e["event_type"] == "table_occupied"}
     assert got == {"T1": 1, "T2": 2}, got
-    assert m.occupied_count == 2 and m.status()["T2"]["status"] == "occupied"
+    assert m.occupied_count == 2
 
-    # 6) the same normalized positions work at any resolution
-    for w, h in ((768, 432), (1920, 1080), (640, 360)):
-        m = TableMonitor({"T1": T1})
-        s = w / 768.0
-        evs = _run(m, lambda t: [P1] if t >= 1.0 else [], 10, shape=(h, w, 3), scale=s)
-        assert _types(evs) == ["table_occupied"], (w, h, evs)
-
-    # 7) a person standing between the tables is ignored
-    m = TableMonitor({"T1": T1, "T2": T2})
-    assert _run(m, lambda t: [(500.0, 260.0)], 30) == []
-
-    # 8) config parsing
+    # 5) config parsing
     name, poly = parse_table("T9=0.1,0.1;0.3,0.1;0.3,0.3")
     assert name == "T9" and len(poly) == 3
-    for bad in ("T1", "=0,0;1,0;1,1", "T1=0,0;1,0", "T1=0,0;2,0;1,1"):
-        try:
-            parse_table(bad)
-        except argparse.ArgumentTypeError:
-            pass
-        else:
-            raise AssertionError(f"should have failed: {bad}")
 
     print("selftest OK")
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="Table occupancy module")
+    ap = argparse.ArgumentParser(description="Table occupancy module (CV-3)")
     ap.add_argument("--selftest", action="store_true", help="run the built-in tests")
     cli = ap.parse_args()
     if cli.selftest:

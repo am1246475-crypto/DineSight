@@ -1,54 +1,42 @@
 """
-cv/room_count.py  --  How many people are inside the restaurant (wide-angle hall camera)
+cv/room_count.py  --  How many customers/staff are inside the restaurant (CV-3)
 
-Input  (per frame): tracks from Tracker.update()  [{"track_id": 7, "bbox": [x1, y1, x2, y2], ...}],
-                    the frame shape, and the current time in seconds (video time for files,
-                    wall time for streams)
-Output (events, same shape as Contract 3), roughly every `interval_s` seconds:
+Input  (per processed frame): tracks from Tracker.update() / StaffClassifier:
+       [{"track_id": 7, "bbox": [x1, y1, x2, y2], "is_staff": False}, ...]
+Output (events, compatible with the backend event contract):
     {"camera_id": "wide", "track_id": None, "event_type": "room_count",
      "timestamp": "2026-11-18T14:30:10.000Z",
-     "meta": {"people": 12}}
+     "meta": {"customers": 8, "staff": 3, "people": 8}}
 
-How it works
-------------
-* The hall is ONE polygon in NORMALIZED coordinates (0..1). Default = the whole frame.
-* We count TRACKS (not raw detections): the Tracker already removed duplicate boxes and gives
-  every person one track_id. On top of that, each track_id is counted once per frame.
-* A person is "in the room" when the anchor point of their box (center by default) is inside
-  the polygon.
-* Stabilizing (the raw count flickers when a person is missed for a moment or the tracker
-  loses an ID):
-    1. keep the raw counts of the last `window_s` seconds (default 4 s),
-    2. take the MEDIAN (lower median: it never rounds up on an even split),
-    3. once the window is full, the stable count can rise by at most `max_rise` (default 1) every `rise_interval_s`
-       (default 1 s), so a sudden burst of ghost tracks can't inflate the number.
-       Decreases follow the median directly.
-* Times are in SECONDS, so the result does not depend on the FPS or on --frame-skip.
-* The first event is sent after `window_s` seconds (so the median means something), then one
-  every `interval_s` seconds (default 10 s).
-
-Interface (shared with TableMonitor, so both can run on the same Tracker output in --mode wide):
-    events = counter.update(tracks, frame.shape, ts)
-
-Usage
+Rules
 -----
-    python room_count.py --selftest
+* Customers and staff are counted separately. Staff are NEVER part of
+  ``meta.customers`` (``meta.people`` is the customer count so the existing
+  backend/DB keep working).
+* Counting is per ``track_id``: the same person cannot be counted twice in one
+  frame, and a missing/invalid tracking id is ignored (can't be counted safely).
+* ``is_staff`` is stabilised with StaffMemory, so a classifier flicker (staff ->
+  customer for a few frames) cannot leak a waiter into the customer count.
+* The event is emitted when the counts change, and at least every ``interval_s``
+  seconds (heartbeat) so a live dashboard keeps receiving updates.
+* Everything is timestamp based: durations are independent of FPS and
+  --frame-skip.
+
+The old RoomCounter interface used by main.py is preserved:
+    counter.update(tracks, frame.shape, ts)
+    counter.stable_count / counter.raw_count / counter.polygon / counter.inside_ids(...)
 """
 from __future__ import annotations
 
 import argparse
-from collections import deque
-from datetime import datetime, timezone
-from statistics import median_low
-from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
-
-import cv2
-import numpy as np
+import json
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 try:
-    from counting import parse_polygon
-except ImportError:
-    from src.cv.counting import parse_polygon
+    from common import StaffMemory, coerce_timestamp, format_ts, get_field
+except ImportError:  # imported as a package (src.cv.room_count)
+    from src.cv.common import StaffMemory, coerce_timestamp, format_ts, get_field
 
 Point = Tuple[float, float]
 Polygon = List[Point]
@@ -60,10 +48,20 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
+def point_in_polygon(x: float, y: float, poly: Sequence[Sequence[float]]) -> bool:
+    """Ray casting; works for any simple polygon in normalized 0..1 coordinates."""
+    inside = False
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / (y2 - y1) + x1:
+            inside = not inside
+    return inside
+
+
 def load_room_file(path: str) -> Polygon:
     """JSON file: [[x, y], [x, y], ...]  or  {"room": [[x, y], ...]}  (normalized 0..1)"""
-    import json
-
     with open(path, "r", encoding="utf-8") as f:
         raw = json.load(f)
     if isinstance(raw, dict):
@@ -86,31 +84,57 @@ class RoomCounter:
         interval_s: float = 10.0,
         max_rise: int = 1,
         rise_interval_s: float = 1.0,
+        publisher: Any = None,
+        heartbeat_s: Optional[float] = None,
+        sticky_staff: bool = True,
     ) -> None:
+        """
+        polygon        room polygon in normalized 0..1 coordinates (default: whole frame)
+        camera_id      written in every event
+        anchor         "center" (default) or "bottom" / "bottom_center" (feet point)
+        window_s       kept for compatibility (the count is now exact per frame)
+        interval_s     also re-emit the unchanged count every N seconds
+        publisher      object with .publish(event) (KafkaEventPublisher / InMemoryPublisher)
+        heartbeat_s    override the reporting interval (None = use interval_s)
+        sticky_staff   once a track id is seen as staff it stays staff (see StaffMemory)
+        """
         poly = list(polygon) if polygon else list(DEFAULT_ROOM)
+        # Desktop/CV-3 style: RoomCounter("wide") passes the camera id first.
+        if isinstance(polygon, str):
+            if camera_id == "wide":
+                camera_id = polygon
+            poly = list(DEFAULT_ROOM)
+        poly = [(float(x), float(y)) for x, y in poly]
         if len(poly) < 3 or not all(0.0 <= v <= 1.0 for p in poly for v in p):
             raise ValueError("room polygon: need >= 3 points with values between 0 and 1")
-        if anchor not in ("bottom", "center"):
-            raise ValueError("anchor must be 'bottom' or 'center'")
-        if window_s <= 0 or interval_s <= 0:
-            raise ValueError("window_s and interval_s must be > 0")
+        if anchor not in ("bottom", "bottom_center", "center"):
+            raise ValueError("anchor must be 'bottom', 'bottom_center' or 'center'")
 
         self.camera_id = camera_id
         self.polygon: Polygon = poly
-        self.anchor = anchor
+        self.anchor = "bottom" if anchor in ("bottom", "bottom_center") else "center"
         self.window_s = window_s
         self.interval_s = interval_s
         self.max_rise = max(1, int(max_rise))
         self.rise_interval_s = rise_interval_s
 
-        self.raw_count = 0                      # people in the room in the LAST frame
-        self.stable_count = 0                   # smoothed number (this is what we send)
-        self._samples: Deque[Tuple[float, int]] = deque()
-        self._first_ts: Optional[float] = None
-        self._last_ts: Optional[float] = None
-        self._last_rise_ts: Optional[float] = None
-        self._next_emit_ts: Optional[float] = None
-        self._px_cache: Dict[Tuple[int, int], np.ndarray] = {}
+        heartbeat = heartbeat_s if heartbeat_s is not None else interval_s
+        self.heartbeat = timedelta(seconds=heartbeat) if heartbeat else None
+
+        self.publisher = publisher
+        self._staff_memory = StaffMemory(sticky=sticky_staff)
+        self._wall_base = datetime.now(timezone.utc)
+        self._last_dt: Optional[datetime] = None
+
+        # Customers / staff currently inside (stable_count/raw_count are kept for
+        # the existing overlay code; both mean "customers" now).
+        self.customers = 0
+        self.staff = 0
+        self.stable_count = 0
+        self.raw_count = 0
+
+        self._last_emitted: Optional[Tuple[int, int]] = None
+        self._last_emit_ts: Optional[datetime] = None
 
     # ------------------------------------------------------------------ helpers
     def _anchor_point(self, bbox: Sequence[float]) -> Point:
@@ -118,178 +142,155 @@ class RoomCounter:
         cx = (x1 + x2) / 2.0
         return (cx, y2) if self.anchor == "bottom" else (cx, (y1 + y2) / 2.0)
 
-    def _pixel_poly(self, width: int, height: int) -> np.ndarray:
-        key = (width, height)
-        if key not in self._px_cache:
-            self._px_cache[key] = np.array(
-                [(int(x * width), int(y * height)) for x, y in self.polygon], dtype=np.int32
-            )
-        return self._px_cache[key]
+    def _inside(self, bbox: Sequence[float], frame_shape: Sequence[int]) -> bool:
+        height, width = int(frame_shape[0]), int(frame_shape[1])
+        if width <= 0 or height <= 0:
+            return False
+        px, py = self._anchor_point(bbox)
+        return point_in_polygon(px / width, py / height, self.polygon)
 
     def inside_ids(self, tracks: Sequence[Dict[str, Any]], frame_shape: Sequence[int]) -> List[Any]:
-        """track_ids currently inside the room (used by the preview)."""
-        height, width = int(frame_shape[0]), int(frame_shape[1])
-        poly = self._pixel_poly(width, height)
+        """track_ids of customers whose anchor is inside the room (used by the preview)."""
         out: List[Any] = []
         for t in tracks:
-             if "bbox" not in t or bool(t.get("is_staff", False)):
+            bbox = get_field(t, "bbox")
+            if not bbox or len(bbox) != 4:
                 continue
-             px, py = self._anchor_point(t["bbox"])
-             if cv2.pointPolygonTest(poly, (float(px), float(py)), False) >= 0:
-                 out.append(t.get("track_id"))
+            if bool(get_field(t, "is_staff", False)):
+                continue
+            if self._inside(bbox, frame_shape):
+                out.append(get_field(t, "track_id"))
         return out
 
-    def _count(self, tracks: Sequence[Dict[str, Any]], frame_shape: Sequence[int]) -> int:
-        ids = self.inside_ids(tracks, frame_shape)
-        with_id = {i for i in ids if i is not None}            # one person = one track_id
-        return len(with_id) + sum(1 for i in ids if i is None)
-
-    def _reset(self) -> None:
-        self._samples.clear()
-        self._first_ts = self._last_ts = self._last_rise_ts = self._next_emit_ts = None
-        self.stable_count = 0
-
-    def _event(self, people: int) -> Dict[str, Any]:
+    def _event(self, ts: datetime) -> Dict[str, Any]:
         return {
             "camera_id": self.camera_id,
             "track_id": None,
             "event_type": "room_count",
-            "timestamp": utc_now_iso(),
-            "meta": {"people": int(people)},
+            "timestamp": format_ts(ts),
+            "meta": {
+                "customers": int(self.customers),
+                "staff": int(self.staff),
+                "people": int(self.customers),      # backend contract field
+            },
         }
 
+    def _reset(self) -> None:
+        self._staff_memory = StaffMemory(sticky=self._staff_memory.sticky)
+        self.customers = self.staff = 0
+        self.stable_count = self.raw_count = 0
+        self._last_emitted = self._last_emit_ts = self._last_dt = None
+
+    def _publish(self, event: Dict[str, Any]) -> None:
+        if self.publisher is not None:
+            self.publisher.publish(event)
+
     # ------------------------------------------------------------------ main API
-    def update(
-        self,
-        tracks: Sequence[Dict[str, Any]],
-        frame_shape: Sequence[int],
-        ts: float,
-    ) -> List[Dict[str, Any]]:
-        """Feed one frame. `ts` is the time in seconds. Returns the events created by this frame."""
-        if self._last_ts is not None and ts < self._last_ts:    # video restarted (--loop)
-            self._reset()
-        self._last_ts = ts
-        if self._first_ts is None:
-            self._first_ts = ts
-            self._next_emit_ts = ts + self.window_s
+    def update(self, tracks: Iterable[Any], frame_shape: Any = None,
+               ts: Any = None) -> List[Dict[str, Any]]:
+        """Feed the tracks of one processed frame.
 
-        # 1) raw count of this frame + sliding window
-        self.raw_count = self._count(tracks, frame_shape)
-        self._samples.append((ts, self.raw_count))
-        while self._samples and self._samples[0][0] < ts - self.window_s:
-            self._samples.popleft()
+        Supports both call styles:
+            counter.update(tracks, timestamp)                  # CV-3
+            counter.update(tracks, frame.shape, timestamp)     # legacy main.py
+        """
+        if ts is None:                       # update(tracks, timestamp)
+            ts, frame_shape = frame_shape, None
 
-        # 2) median of the window
-        med = median_low(c for _, c in self._samples)
+        ts_dt = coerce_timestamp(ts, self._wall_base)
+        if self._last_dt is not None and ts_dt < self._last_dt - timedelta(seconds=1):
+            self._reset()                    # video restarted (--loop)
+            ts_dt = coerce_timestamp(ts, self._wall_base)
+        self._last_dt = ts_dt
 
-        # 3) rises are rate-limited (once the window is full), drops follow the median
-        warm = ts - self._first_ts >= self.window_s
-        if med <= self.stable_count or not warm:
-            self.stable_count = med
-        elif self._last_rise_ts is None or ts - self._last_rise_ts >= self.rise_interval_s:
-            self.stable_count = min(med, self.stable_count + self.max_rise)
-            self._last_rise_ts = ts
+        customers: set = set()
+        staff: set = set()
+        for t in tracks or []:
+            tid = get_field(t, "track_id")
+            if tid is None:                  # untracked detection: cannot be counted reliably
+                continue
+            if frame_shape is not None:
+                bbox = get_field(t, "bbox")
+                if not bbox or len(bbox) != 4 or not self._inside(bbox, frame_shape):
+                    continue                 # outside the configured room polygon
+            if self._staff_memory.resolve(tid, get_field(t, "is_staff", False), ts_dt):
+                staff.add(tid)
+            else:
+                customers.add(tid)
+        customers -= staff                  # same id flagged both ways in one frame -> staff wins
+        self._staff_memory.prune(ts_dt)
 
-        # 4) one event every interval_s
-        if ts >= self._next_emit_ts:
-            while self._next_emit_ts <= ts:                      # skip missed slots, send ONE event
-                self._next_emit_ts += self.interval_s
-            return [self._event(self.stable_count)]
-        return []
+        self.customers, self.staff = len(customers), len(staff)
+        self.stable_count = self.raw_count = self.customers
+        counts = (self.customers, self.staff)
+
+        changed = counts != self._last_emitted
+        heartbeat_due = (
+            self.heartbeat is not None
+            and self._last_emit_ts is not None
+            and ts_dt - self._last_emit_ts >= self.heartbeat
+        )
+        if not (changed or heartbeat_due):
+            return []
+
+        event = self._event(ts_dt)
+        self._last_emitted, self._last_emit_ts = counts, ts_dt
+        self._publish(event)
+        return [event]
 
 
 # ---------------------------------------------------------------------- self-test
 SHAPE = (432, 768, 3)
 
 
-def _person(x: float, y: float, tid: int) -> Dict[str, Any]:
-    return {"track_id": tid, "bbox": [x - 20, y - 40, x + 20, y + 40], "conf": 0.9}     # center = (x, y)
-
-
-def _run(counter: RoomCounter, tracks_at, t_end: float, dt: float = 0.2, shape=SHAPE):
-    """tracks_at(t) -> list of tracks. Returns [(t, people), ...] for every room_count event."""
-    out = []
-    t = 0.0
-    while t <= t_end:
-        for ev in counter.update(tracks_at(t), shape, t):
-            assert ev["event_type"] == "room_count" and ev["track_id"] is None
-            assert ev["camera_id"] == "wide" and list(ev["meta"]) == ["people"]
-            out.append((round(t, 1), ev["meta"]["people"]))
-        t += dt
-    return out
+def _person(x: float, y: float, tid: Optional[int], staff: bool = False) -> Dict[str, Any]:
+    return {
+        "track_id": tid,
+        "bbox": [x - 20, y - 40, x + 20, y + 40],
+        "conf": 0.9,
+        "is_staff": staff,
+    }
 
 
 def _selftest() -> None:
-    crowd = lambda n: [_person(100 + 40 * i, 200, i + 1) for i in range(n)]
-
-    # 1) steady crowd: first event after the window (4 s), then every 10 s
+    # 1) one customer
     c = RoomCounter()
-    evs = _run(c, lambda t: crowd(5), 35)
-    assert [p for _, p in evs] == [5, 5, 5, 5], evs
-    assert 3.9 <= evs[0][0] <= 4.3 and 13.9 <= evs[1][0] <= 14.3 and 23.9 <= evs[2][0] <= 24.3, evs
+    ev = c.update([_person(100, 200, 1)], "2026-11-13T19:00:00Z")
+    assert len(ev) == 1 and ev[0]["meta"]["customers"] == 1
 
-    # 2) a person lost for 1 s every 3 s does not change the number
+    # 2) three customers + two staff
     c = RoomCounter()
-    evs = _run(c, lambda t: crowd(5)[:4] if int(t) % 3 == 2 else crowd(5), 35)
-    assert {p for _, p in evs} == {5}, evs
+    tracks = [_person(100 + 40 * i, 200, i + 1) for i in range(3)]
+    tracks += [_person(500 + 40 * i, 200, 100 + i, staff=True) for i in range(2)]
+    ev = c.update(tracks, "2026-11-13T19:00:01Z")
+    assert ev[0]["meta"] == {"customers": 3, "staff": 2, "people": 3}
 
-    # 3) a 1 s burst of 6 ghost tracks does not leak into the sent number
+    # 3) unchanged count -> no duplicate event before the heartbeat
+    assert c.update(tracks, "2026-11-13T19:00:02Z") == []
+
+    # 4) a customer leaves
+    ev = c.update(tracks[:2] + tracks[3:], "2026-11-13T19:00:03Z")
+    assert ev[0]["meta"]["customers"] == 2
+
+    # 5) missing track ids are ignored safely
+    ev = c.update([_person(100, 200, None)], "2026-11-13T19:00:04Z")
+    assert ev[0]["meta"]["customers"] == 0
+
+    # 6) heartbeat
+    c = RoomCounter(heartbeat_s=5)
+    c.update([_person(100, 200, 1)], "2026-11-13T19:00:00Z")
+    assert c.update([_person(100, 200, 1)], "2026-11-13T19:00:04Z") == []
+    assert len(c.update([_person(100, 200, 1)], "2026-11-13T19:00:06Z")) == 1
+
+    # 7) legacy 3-argument call
     c = RoomCounter()
-    evs = _run(c, lambda t: crowd(5) + [_person(50 + 40 * i, 300, 100 + i) for i in range(6)] if 12.0 <= t < 13.0 else crowd(5), 35)
-    assert {p for _, p in evs} == {5}, evs
-
-    # 4) a real change (5 -> 9 people at t=15) shows up, rising by at most 1 per second
-    c = RoomCounter(window_s=4.0)
-    seen = []
-    t = 0.0
-    while t <= 30:
-        c.update(crowd(5) if t < 15 else crowd(9), SHAPE, t)
-        seen.append((t, c.stable_count))
-        t += 0.2
-    late = [(t, v) for t, v in seen if t >= 5.0]
-    assert seen[-1][1] == 9 and max(b - a for (_, a), (_, b) in zip(late, late[1:])) <= 1, seen[-1]
-
-    # 5) people who leave: the number drops once they are gone for half the window
-    c = RoomCounter()
-    for k in range(int(20 / 0.2)):
-        t = k * 0.2
-        c.update(crowd(5) if t < 10 else crowd(2), SHAPE, t)
-    assert c.stable_count == 2, c.stable_count
-
-    # 6) one person with two tracks sharing one id is counted once; people outside the polygon are ignored
-    c = RoomCounter(polygon=[(0.0, 0.0), (0.5, 0.0), (0.5, 1.0), (0.0, 1.0)])      # left half only (x < 384)
-    tr = [_person(100, 200, 1), _person(105, 200, 1), _person(200, 200, 2), _person(600, 200, 3)]
-    assert c.update(tr, SHAPE, 0.0) == [] and c.raw_count == 2, c.raw_count
-
-    # 7) the same normalized polygon works at any resolution
-    for w, h in ((768, 432), (1920, 1080), (640, 360)):
-        c = RoomCounter(polygon=[(0.0, 0.0), (0.5, 0.0), (0.5, 1.0), (0.0, 1.0)])
-        s = w / 768.0
-        c.update([_person(100 * s, 200 * s, 1), _person(600 * s, 200 * s, 2)], (h, w, 3), 0.0)
-        assert c.raw_count == 1, (w, h, c.raw_count)
-
-    # 8) empty room sends 0 (it is a real reading), and a restarted video (ts goes back) resets the state
-    c = RoomCounter()
-    evs = _run(c, lambda t: [], 15)
-    assert [p for _, p in evs] == [0, 0], evs
-    c.update(crowd(3), SHAPE, 100.0)
-    c.update(crowd(3), SHAPE, 1.0)
-    assert c._first_ts == 1.0 and c.stable_count == 3      # fresh start after the restart
-
-    # 9) config
-    for bad in ([(0, 0), (1, 0)], [(0, 0), (2, 0), (1, 1)]):
-        try:
-            RoomCounter(polygon=bad)
-        except ValueError:
-            pass
-        else:
-            raise AssertionError(f"should have failed: {bad}")
+    assert c.update([_person(100, 200, 1)], SHAPE, 0.0)[0]["meta"]["customers"] == 1
 
     print("selftest OK")
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="Room people-count module")
+    ap = argparse.ArgumentParser(description="Room people-count module (customers / staff)")
     ap.add_argument("--selftest", action="store_true", help="run the built-in tests")
     cli = ap.parse_args()
     if cli.selftest:

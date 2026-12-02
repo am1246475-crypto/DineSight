@@ -350,7 +350,8 @@ def draw_overlay(frame, tracks: List[Dict[str, Any]], counter: ZoneCounter, fps:
     cv2.putText(frame, text, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
 
 
-STATUS_COLORS = {"occupied": (60, 60, 255), "available": (70, 200, 70)}   # BGR: red / green
+STATUS_COLORS = {"occupied": (60, 60, 255), "free": (70, 200, 70),
+                 "available": (70, 200, 70)}   # BGR: red / green (free == available)
 
 
 def draw_tables_overlay(frame, tracks: List[Dict[str, Any]], monitor: TableMonitor, fps: float, ts: float) -> None:
@@ -667,6 +668,7 @@ def main() -> None:
     writer_size: Tuple[int, int] = (0, 0)
     fps_ema = 0.0
     idx = -1
+    last_ts = None
     try:
         while True:
             ok, frame = source.read()
@@ -686,6 +688,7 @@ def main() -> None:
             dets = detect(frame, conf=args.conf, imgsz=args.imgsz)       # Contract 1
             tracks = tracker.update(dets, frame)                         # Contract 2 (CV-2 order: dets, frame)
             ts = time.time() if source.is_stream else idx / source.fps     # seconds (video time for files)
+            last_ts = ts
             if staff_clf is not None:
                 tracks = staff_clf.update(tracks, frame, ts)
             new_events = []
@@ -728,7 +731,10 @@ def main() -> None:
                         f"visits={total_visits}  (video {ts:.1f}s)"
                     )
                 elif et == "room_count":
-                    print(f"[event] {et:14s} people={meta.get('people')}  (video {ts:.1f}s)")
+                    print(
+                        f"[event] {et:14s} customers={meta.get('customers')} "
+                        f"staff={meta.get('staff')}  (video {ts:.1f}s)"
+                    )
                 elif et in ("table_occupied", "table_free"):
                     print(
                         f"[event] {et:14s} table={meta.get('table_id')}  "
@@ -792,6 +798,19 @@ def main() -> None:
             writer.release()
         if args.show:
             cv2.destroyAllWindows()
+        # Close any table session still open at the end of the video/stream so the
+        # final table_free event (with duration + max_people) is not lost.
+        if monitor is not None and last_ts is not None:
+            try:
+                for ev in monitor.flush(last_ts):
+                    sender.send(ev)
+                    print(
+                        f"[event] {ev['event_type']:14s} table={ev['meta'].get('table_id')}  "
+                        f"duration={ev['meta'].get('session_duration_s')}s  "
+                        f"max_people={ev['meta'].get('max_people')}  (flush)"
+                    )
+            except Exception as e:
+                print(f"[main] session flush skipped ({e})")
         sender.stop()
         if args.mode == "all":
             tab_str = f"  tables occupied now={monitor.occupied_count}/{len(monitor.polygons)}" if monitor else ""
