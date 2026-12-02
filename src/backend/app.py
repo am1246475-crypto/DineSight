@@ -19,7 +19,7 @@ from db import (
     get_room_counts,
 )
 from routes.analytics import router as analytics_router
-from kafka.consumer import DineSightKafkaConsumer # type: ignore
+from kafka.consumer import DineSightKafkaConsumer  # type: ignore
 
 app = FastAPI(title="DineSight API")
 app.include_router(analytics_router)
@@ -41,6 +41,7 @@ async def broadcast_event_data(event_data: dict):
             "exited": stats["exited"],
             "in_room": stats["in_room"],
         })
+
     elif event_type in ("table_occupied", "table_free"):
         table_id = meta.get("table_id")
         statuses = get_table_status()
@@ -54,6 +55,7 @@ async def broadcast_event_data(event_data: dict):
             "event_type": event_type,
             "status": current_status,
         })
+
     elif event_type == "room_count":
         room_counts = get_room_counts()
         latest_count = room_counts[0] if room_counts else None
@@ -69,14 +71,25 @@ async def startup_event():
     loop = asyncio.get_running_loop()
 
     def _sync_broadcast(ev_dict: dict):
-        asyncio.run_coroutine_threadsafe(broadcast_event_data(ev_dict), loop)
+        asyncio.run_coroutine_threadsafe(
+            broadcast_event_data(ev_dict),
+            loop,
+        )
 
     try:
-        _kafka_consumer = DineSightKafkaConsumer(broadcast_callback=_sync_broadcast)
+        _kafka_consumer = DineSightKafkaConsumer(
+            broadcast_callback=_sync_broadcast
+        )
         _kafka_consumer.start_background()
-        print("[FastAPI] Integrated Kafka Consumer started; real-time dashboard updates active!")
+        print(
+            "[FastAPI] Integrated Kafka Consumer started; "
+            "real-time dashboard updates active!"
+        )
     except Exception as exc:
-        print(f"[FastAPI] Note: Kafka Consumer background start skipped ({exc})")
+        print(
+            "[FastAPI] Note: Kafka Consumer background start skipped "
+            f"({exc})"
+        )
 
 
 @app.on_event("shutdown")
@@ -84,7 +97,6 @@ def shutdown_event():
     global _kafka_consumer
     if _kafka_consumer:
         _kafka_consumer.stop()
-
 
 
 # Allow Dashboard to communicate with the backend
@@ -110,7 +122,8 @@ class Event(BaseModel):
         "exit",
         "table_occupied",
         "table_free",
-        "room_count"
+        "room_count",
+        "heatmap",
     ]
 
     timestamp: Optional[datetime] = None
@@ -126,16 +139,30 @@ class Event(BaseModel):
             table_id = self.meta.get("table_id")
 
             if not table_id:
-                raise ValueError(
-                    "Table events require meta.table_id"
-                )
+                raise ValueError("Table events require meta.table_id")
 
         if self.event_type == "room_count":
-            people = self.meta.get("people")
+            customers = self.meta.get(
+                "customers",
+                self.meta.get(
+                    "customer_count",
+                    self.meta.get("people")
+                ),
+            )
 
-            if type(people) is not int or people < 0:
+            staff = self.meta.get(
+                "staff",
+                self.meta.get("staff_count", 0),
+            )
+
+            if type(customers) is not int or customers < 0:
                 raise ValueError(
-                    "room_count requires a non-negative integer people"
+                    "room_count requires a non-negative customer count"
+                )
+
+            if type(staff) is not int or staff < 0:
+                raise ValueError(
+                    "room_count requires a non-negative staff count"
                 )
 
         if self.event_type == "table_occupied":
@@ -169,7 +196,7 @@ class TablesUpdate(BaseModel):
         for table_id, polygon in self.tables.items():
 
             if not table_id.strip():
-                raise ValueError("table ID cannot be empty")
+                raise ValueError("Table ID cannot be empty")
 
             if len(polygon) < 3:
                 raise ValueError(
@@ -240,7 +267,7 @@ async def create_event(event: Event):
         if result.get("status") in ("duplicate", "ignored"):
             return {
                 "message": "Event was not processed",
-                **result
+                **result,
             }
 
         # Broadcast live update to WebSockets
@@ -248,7 +275,7 @@ async def create_event(event: Event):
 
         return {
             "message": "Event saved successfully",
-            **result
+            **result,
         }
 
     except ValueError as e:
@@ -419,12 +446,24 @@ async def websocket_live(websocket: WebSocket):
 @app.get("/kafka/metrics")
 def kafka_metrics():
     global _kafka_consumer
+
     if _kafka_consumer:
         return _kafka_consumer.get_metrics()
+
     return {
         "status": "idle",
-        "message": "Kafka consumer not currently running inside API process (start via CLI or set KAFKA_ENABLE_CONSUMER=1)",
-        "bootstrap_servers": os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"),
-        "topic": os.getenv("KAFKA_TOPIC_EVENTS", "dinesight.events.raw"),
+        "message": (
+            "Kafka consumer not currently running inside API process "
+            "(start via CLI or set KAFKA_ENABLE_CONSUMER=1)"
+        ),
+        "bootstrap_servers": os.getenv(
+            "KAFKA_BOOTSTRAP_SERVERS",
+            "localhost:9092",
+        ),
+        "topic": os.getenv(
+            "KAFKA_TOPIC_EVENTS",
+            "dinesight.events.raw",
+        ),
     }
+
 
