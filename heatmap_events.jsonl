@@ -1,0 +1,8 @@
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-02T16:23:55.985Z", "meta": {"people": 2}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-02T16:24:03.526Z", "meta": {"people": 4}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-02T16:24:11.050Z", "meta": {"people": 4}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-02T16:24:18.636Z", "meta": {"people": 5}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-02T16:24:26.130Z", "meta": {"people": 6}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-02T16:24:33.540Z", "meta": {"people": 3}}
+{"camera_id": "wide", "event_type": "heatmap", "track_id": null, "timestamp": "2026-12-02T16:24:38.026532Z", "meta": {"grid": [32, 18], "window_s": 60, "cells": [[4, 11, 1], [5, 11, 1], [5, 15, 1], [6, 16, 1], [7, 10, 3], [8, 10, 4], [8, 13, 1], [8, 14, 3], [8, 15, 1], [10, 8, 2], [11, 8, 4], [12, 8, 3], [13, 7, 1], [13, 9, 1], [13, 10, 1], [13, 11, 1], [14, 9, 1], [14, 11, 1], [15, 5, 2], [15, 6, 1], [16, 3, 2], [16, 4, 1], [16, 5, 3], [16, 6, 1], [17, 3, 3], [17, 4, 1], [17, 5, 3], [17, 7, 1], [17, 10, 2], [17, 11, 2], [18, 3, 2], [18, 5, 2], [18, 8, 1], [18, 10, 2], [19, 9, 1], [19, 11, 3], [20, 11, 3], [21, 9, 1], [21, 10, 1], [21, 11, 4], [22, 9, 2], [22, 10, 8], [22, 11, 8], [23, 10, 2], [23, 11, 5], [23, 12, 1], [26, 10, 2], [26, 12, 2]]}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-02T16:24:41.013Z", "meta": {"people": 4}}
