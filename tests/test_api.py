@@ -7,7 +7,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 # Allow running tests directly without a live PostgreSQL / Kafka instance
-BACKEND_DIR = Path(__file__).resolve().parents[1]
+_HERE = Path(__file__).resolve().parent
+BACKEND_DIR = _HERE if (_HERE / "app.py").exists() else _HERE.parent / "src" / "backend"
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
