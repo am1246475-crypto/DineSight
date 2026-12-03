@@ -1,4 +1,3 @@
-# src/backend/routes/analytics.py
 from __future__ import annotations
 
 from datetime import datetime
@@ -51,4 +50,3 @@ def read_table_kpis(
         return get_table_kpis(from_date=from_date, to_date=to_date, table_id=table_id)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
-

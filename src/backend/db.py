@@ -1,5 +1,4 @@
-
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import os
 from pathlib import Path
 import threading
@@ -26,6 +25,7 @@ _conn = None
 @contextmanager
 def get_connection():
     global _conn
+
     with _db_lock:
         if _conn is None or _conn.closed:
             _conn = psycopg.connect(DATABASE_URL)
@@ -38,6 +38,7 @@ def get_connection():
                 except Exception:
                     pass
                 _conn = psycopg.connect(DATABASE_URL)
+
         with _conn.transaction():
             yield _conn
 
@@ -55,18 +56,121 @@ def parse_timestamp(value):
     return value
 
 
-def save_event(event):
+def _validate_non_negative_int(value, field_name):
+    if type(value) is not int or value < 0:
+        raise ValueError(
+            f"{field_name} must be a non-negative integer"
+        )
+    return value
+
+
+def _register_camera(cur, camera_id):
+    cur.execute(
+        """
+        INSERT INTO cameras (id, role)
+        VALUES (%s, 'general')
+        ON CONFLICT (id) DO NOTHING
+        """,
+        (camera_id,),
+    )
+
+
+def _register_kafka_message(cur, kafka_identity):
+    """
+    Register a Kafka message inside the same transaction as its data.
+
+    kafka_identity format:
+    {
+        "topic": "...",
+        "partition": 0,
+        "offset": 123
+    }
+    """
+    if kafka_identity is None:
+        return True
+
+    topic = kafka_identity.get("topic")
+    partition = kafka_identity.get("partition")
+    offset = kafka_identity.get("offset")
+
+    if (
+        not isinstance(topic, str)
+        or not topic
+        or type(partition) is not int
+        or type(offset) is not int
+        or partition < 0
+        or offset < 0
+    ):
+        raise ValueError("Invalid Kafka message identity")
+
+    cur.execute(
+        """
+        INSERT INTO processed_kafka_messages
+            (topic, partition_id, message_offset)
+        VALUES (%s, %s, %s)
+        ON CONFLICT DO NOTHING
+        RETURNING topic
+        """,
+        (topic, partition, offset),
+    )
+
+    return cur.fetchone() is not None
+
+
+def _validate_heatmap(meta):
+    grid = meta.get("grid")
+    cells = meta.get("cells")
+
+    if (
+        not isinstance(grid, list)
+        or len(grid) != 2
+        or type(grid[0]) is not int
+        or type(grid[1]) is not int
+        or grid[0] <= 0
+        or grid[1] <= 0
+    ):
+        raise ValueError(
+            "Heatmap grid must contain two positive integers"
+        )
+
+    grid_w, grid_h = grid
+
+    if not isinstance(cells, list):
+        raise ValueError("Heatmap cells must be a list")
+
+    for cell in cells:
+        if not isinstance(cell, (list, tuple)) or len(cell) != 3:
+            raise ValueError(
+                "Each heatmap cell must contain x, y, and visits"
+            )
+
+        x, y, visits = cell
+
+        if (
+            type(x) is not int
+            or type(y) is not int
+            or type(visits) is not int
+            or not (0 <= x < grid_w)
+            or not (0 <= y < grid_h)
+            or visits < 0
+        ):
+            raise ValueError("Invalid heatmap cell values")
+
+    return grid_w, grid_h, cells
+
+
+def save_event(event, kafka_identity=None):
     """Save an event and update related database tables."""
 
-    event_type = event["event_type"]
-    camera_id = event["camera_id"]
+    event_type = event.get("event_type")
+    camera_id = event.get("camera_id")
     track_id = event.get("track_id")
     meta = event.get("meta") or {}
 
     if not isinstance(meta, dict):
         raise ValueError("meta must be a dictionary")
 
-    if not camera_id:
+    if not isinstance(camera_id, str) or not camera_id.strip():
         raise ValueError("camera_id is required")
 
     timestamp = parse_timestamp(
@@ -79,41 +183,35 @@ def save_event(event):
         "table_occupied",
         "table_free",
         "room_count",
+        "heatmap",
     }
 
     if event_type not in allowed_types:
         raise ValueError("Unsupported event_type")
 
-    # Handle room count events separately
+    # Validate room count fields before opening the transaction.
     if event_type == "room_count":
-        people = meta.get("people")
+        customer_count = meta.get(
+            "customers",
+            meta.get("customer_count", meta.get("people")),
+        )
+        staff_count = meta.get(
+            "staff",
+            meta.get("staff_count", 0),
+        )
 
-        if type(people) is not int or people < 0:
-            raise ValueError(
-                "room_count requires a non-negative integer people"
-            )
+        _validate_non_negative_int(
+            customer_count, "customer_count"
+        )
+        _validate_non_negative_int(
+            staff_count, "staff_count"
+        )
 
-        with get_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO cameras (id, role)
-                    VALUES (%s, 'general')
-                    ON CONFLICT (id) DO NOTHING
-                    """,
-                    (camera_id,),
-                )
-                cur.execute(
-                    """
-                    INSERT INTO room_counts (camera_id, ts, people)
-                    VALUES (%s, %s, %s)
-                    """,
-                    (camera_id, timestamp, people),
-                )
+        # Keep compatibility with older events and API responses.
+        people = meta.get("people", customer_count)
+        _validate_non_negative_int(people, "people")
 
-        return {"status": "saved", "event_type": event_type}
-
-    # Handle table events
+    # Validate table event fields.
     table_id = (
         meta.get("table_id")
         if event_type.startswith("table_")
@@ -124,27 +222,133 @@ def save_event(event):
         raise ValueError("Table events require meta.table_id")
 
     if event_type == "table_occupied":
-        people = meta.get("people", 0)
+        people = _validate_non_negative_int(
+            meta.get("people", 0), "people"
+        )
 
-        if type(people) is not int or people < 0:
-            raise ValueError(
-                "table_occupied requires a non-negative integer people"
+    if event_type == "table_free":
+        supplied_duration = meta.get("session_duration_s")
+        supplied_max_people = meta.get("max_people")
+
+        if supplied_duration is not None:
+            _validate_non_negative_int(
+                supplied_duration, "session_duration_s"
+            )
+
+        if supplied_max_people is not None:
+            _validate_non_negative_int(
+                supplied_max_people, "max_people"
+            )
+
+    # Validate heatmap data.
+    if event_type == "heatmap":
+        grid_w, grid_h, cells = _validate_heatmap(meta)
+
+        window_seconds = meta.get("window_s", 60)
+        _validate_non_negative_int(
+            window_seconds, "window_s"
+        )
+
+        if window_seconds == 0:
+            raise ValueError("window_s must be greater than zero")
+
+        raw_window_start = (
+            meta.get("window_start")
+            or event.get("window_start")
+        )
+
+        if raw_window_start is not None:
+            window_start = parse_timestamp(raw_window_start)
+        else:
+            window_start = timestamp - timedelta(
+                seconds=window_seconds
             )
 
     with get_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO cameras (id, role)
-                VALUES (%s, 'general')
-                ON CONFLICT (id) DO NOTHING
-                """,
-                (camera_id,),
-            )
 
+            # Kafka deduplication and data writes share one transaction.
+            if not _register_kafka_message(cur, kafka_identity):
+                return {"status": "duplicate"}
+
+            _register_camera(cur, camera_id)
+
+            # Save room count events.
+            if event_type == "room_count":
+                cur.execute(
+                    """
+                    INSERT INTO room_counts
+                        (
+                            camera_id,
+                            ts,
+                            people,
+                            customer_count,
+                            staff_count
+                        )
+                    VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    (
+                        camera_id,
+                        timestamp,
+                        people,
+                        customer_count,
+                        staff_count,
+                    ),
+                )
+
+                return {
+                    "status": "saved",
+                    "event_type": event_type,
+                }
+
+            # Save heatmap snapshots.
+            if event_type == "heatmap":
+
+                # Fallback logical deduplication for calls without Kafka identity.
+                if kafka_identity is None:
+                    cur.execute(
+                        """
+                        SELECT id
+                        FROM heatmap_snapshots
+                        WHERE camera_id = %s
+                          AND window_start = %s
+                        LIMIT 1
+                        """,
+                        (camera_id, window_start),
+                    )
+
+                    if cur.fetchone() is not None:
+                        return {"status": "duplicate"}
+
+                cur.execute(
+                    """
+                    INSERT INTO heatmap_snapshots
+                        (
+                            camera_id,
+                            window_start,
+                            grid_w,
+                            grid_h,
+                            cells
+                        )
+                    VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    (
+                        camera_id,
+                        window_start,
+                        grid_w,
+                        grid_h,
+                        Jsonb(cells),
+                    ),
+                )
+
+                return {
+                    "status": "saved",
+                    "event_type": event_type,
+                }
+
+            # Handle table events.
             if event_type.startswith("table_"):
 
-                # Check that the table exists
                 cur.execute(
                     """
                     SELECT id
@@ -156,18 +360,23 @@ def save_event(event):
                 )
 
                 if cur.fetchone() is None:
-                    # Auto-register table if not previously defined so events are never dropped
                     cur.execute(
                         """
                         INSERT INTO restaurant_tables
-                            (id, camera_id, polygon, source, active, updated_at)
+                            (
+                                id,
+                                camera_id,
+                                polygon,
+                                source,
+                                active,
+                                updated_at
+                            )
                         VALUES (%s, %s, '[]'::jsonb, 'auto_event', TRUE, NOW())
                         ON CONFLICT (id) DO NOTHING
                         """,
                         (table_id, camera_id),
                     )
 
-                # Get current table status
                 cur.execute(
                     """
                     SELECT status
@@ -183,7 +392,6 @@ def save_event(event):
                     status_row[0] if status_row else "free"
                 )
 
-                # Ignore repeated occupied events
                 if (
                     event_type == "table_occupied"
                     and current_status == "occupied"
@@ -193,7 +401,6 @@ def save_event(event):
                         "reason": "already occupied",
                     }
 
-                # Ignore free events without an open session
                 if (
                     event_type == "table_free"
                     and current_status != "occupied"
@@ -203,7 +410,7 @@ def save_event(event):
                         "reason": "no open session",
                     }
 
-            # Insert event and prevent duplicates
+            # Insert regular event and use the existing database dedup index.
             cur.execute(
                 """
                 INSERT INTO events
@@ -227,13 +434,11 @@ def save_event(event):
             if inserted is None:
                 return {"status": "duplicate"}
 
-            # Handle entry and exit events
+            # Handle entry and exit events.
             if event_type in ("enter", "exit"):
-
                 entered = 1 if event_type == "enter" else 0
                 exited = 1 if event_type == "exit" else 0
 
-                # Calculate occupancy using events up to this timestamp
                 cur.execute(
                     """
                     SELECT
@@ -253,7 +458,6 @@ def save_event(event):
                 total_entered, total_exited = cur.fetchone()
                 current = max(total_entered - total_exited, 0)
 
-                # Update daily statistics
                 cur.execute(
                     """
                     INSERT INTO daily_stats
@@ -264,11 +468,9 @@ def save_event(event):
                         total_entered =
                             daily_stats.total_entered
                             + EXCLUDED.total_entered,
-
                         total_exited =
                             daily_stats.total_exited
                             + EXCLUDED.total_exited,
-
                         peak_occupancy = GREATEST(
                             daily_stats.peak_occupancy,
                             EXCLUDED.peak_occupancy
@@ -282,9 +484,8 @@ def save_event(event):
                     ),
                 )
 
-            # Handle table occupied events
+            # Handle table occupied events.
             elif event_type == "table_occupied":
-
                 cur.execute(
                     """
                     INSERT INTO table_status
@@ -305,7 +506,6 @@ def save_event(event):
                     ),
                 )
 
-                # Start a new table session
                 cur.execute(
                     """
                     INSERT INTO table_sessions
@@ -315,17 +515,63 @@ def save_event(event):
                     (table_id, timestamp, people),
                 )
 
-            # Handle table free events
+            # Handle table free events.
             elif event_type == "table_free":
 
                 cur.execute(
                     """
+                    SELECT started_at, max_people
+                    FROM table_sessions
+                    WHERE table_id = %s
+                      AND ended_at IS NULL
+                    ORDER BY started_at DESC
+                    LIMIT 1
+                    FOR UPDATE
+                    """,
+                    (table_id,),
+                )
+
+                session_row = cur.fetchone()
+
+                if session_row is None:
+                    return {
+                        "status": "ignored",
+                        "reason": "no open session",
+                    }
+
+                started_at, existing_max_people = session_row
+
+                duration = meta.get("session_duration_s")
+
+                if duration is None:
+                    duration = max(
+                        0,
+                        round((timestamp - started_at).total_seconds()),
+                    )
+
+                max_people = meta.get(
+                    "max_people",
+                    existing_max_people or 0,
+                )
+
+                cur.execute(
+                    """
                     UPDATE table_sessions
-                    SET ended_at = %s
+                    SET ended_at = %s,
+                        session_duration_s = %s,
+                        max_people = GREATEST(
+                            COALESCE(max_people, 0),
+                            %s
+                        )
                     WHERE table_id = %s
                       AND ended_at IS NULL
                     """,
-                    (timestamp, table_id),
+                    (
+                        timestamp,
+                        duration,
+                        max_people,
+                        table_id,
+                    ),
                 )
 
                 cur.execute(
@@ -340,7 +586,10 @@ def save_event(event):
                     (timestamp, timestamp, table_id),
                 )
 
-    return {"status": "saved", "event_type": event_type}
+    return {
+        "status": "saved",
+        "event_type": event_type,
+    }
 
 
 def upsert_tables(tables, camera_id="wide", source="automatic"):
@@ -425,7 +674,13 @@ def get_table_sessions(from_date=None, to_date=None, table_id=None):
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT id, table_id, started_at, ended_at, max_people
+                SELECT
+                    id,
+                    table_id,
+                    started_at,
+                    ended_at,
+                    max_people,
+                    session_duration_s
                 FROM table_sessions
                 WHERE (
                     %s::timestamptz IS NULL
@@ -458,6 +713,7 @@ def get_table_sessions(from_date=None, to_date=None, table_id=None):
                     "started_at": row[2].isoformat(),
                     "ended_at": row[3].isoformat() if row[3] else None,
                     "max_people": row[4],
+                    "session_duration_s": row[5],
                 }
                 for row in cur.fetchall()
             ]
@@ -468,7 +724,13 @@ def get_room_counts(from_date=None, to_date=None):
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT id, camera_id, ts, people
+                SELECT
+                    id,
+                    camera_id,
+                    ts,
+                    people,
+                    customer_count,
+                    staff_count
                 FROM room_counts
                 WHERE (%s::timestamptz IS NULL OR ts >= %s)
                   AND (%s::timestamptz IS NULL OR ts <= %s)
@@ -488,15 +750,136 @@ def get_room_counts(from_date=None, to_date=None):
                     "camera_id": row[1],
                     "timestamp": row[2].isoformat(),
                     "people": row[3],
+                    "customer_count": row[4],
+                    "staff_count": row[5],
                 }
                 for row in cur.fetchall()
             ]
 
 
+def get_heatmap_snapshots(
+    from_date=None,
+    to_date=None,
+    camera_id=None,
+):
+    """Retrieve heatmap snapshots for a selected camera and time range."""
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    id,
+                    camera_id,
+                    window_start,
+                    grid_w,
+                    grid_h,
+                    cells,
+                    created_at
+                FROM heatmap_snapshots
+                WHERE (%s::timestamptz IS NULL OR window_start >= %s)
+                  AND (%s::timestamptz IS NULL OR window_start <= %s)
+                  AND (%s::text IS NULL OR camera_id = %s)
+                ORDER BY window_start
+                """,
+                (
+                    from_date,
+                    from_date,
+                    to_date,
+                    to_date,
+                    camera_id,
+                    camera_id,
+                ),
+            )
+
+            return [
+                {
+                    "id": row[0],
+                    "camera_id": row[1],
+                    "window_start": row[2].isoformat(),
+                    "grid_w": row[3],
+                    "grid_h": row[4],
+                    "cells": row[5],
+                    "created_at": row[6].isoformat() if row[6] else None,
+                }
+                for row in cur.fetchall()
+            ]
+
+
+
+def get_heatmap_aggregation(from_date, to_date, camera_id=None):
+    """Aggregate heatmap cell visits over a selected time range.
+
+    A camera_id is recommended. If omitted, snapshots from more than one
+    camera are not combined because their grids may represent different views.
+    """
+
+    snapshots = get_heatmap_snapshots(
+        from_date=from_date,
+        to_date=to_date,
+        camera_id=camera_id,
+    )
+
+    if not snapshots:
+        return {
+            "camera_id": camera_id,
+            "grid_w": 0,
+            "grid_h": 0,
+            "cells": [],
+            "snapshots_count": 0,
+        }
+
+    camera_ids = {snapshot["camera_id"] for snapshot in snapshots}
+    if len(camera_ids) > 1:
+        raise ValueError(
+            "camera_id is required to aggregate heatmaps from multiple cameras"
+        )
+
+    grid_w = snapshots[0]["grid_w"]
+    grid_h = snapshots[0]["grid_h"]
+    aggregated = {}
+
+    for snapshot in snapshots:
+        if snapshot["grid_w"] != grid_w or snapshot["grid_h"] != grid_h:
+            raise ValueError(
+                "Heatmap snapshots must have matching grid dimensions"
+            )
+
+        for cell in snapshot["cells"]:
+            if not isinstance(cell, (list, tuple)) or len(cell) != 3:
+                raise ValueError("Invalid stored heatmap cell")
+
+            x, y, visits = cell
+            if (
+                type(x) is not int
+                or type(y) is not int
+                or type(visits) is not int
+                or not (0 <= x < grid_w)
+                or not (0 <= y < grid_h)
+                or visits < 0
+            ):
+                raise ValueError("Invalid stored heatmap cell values")
+
+            key = (x, y)
+            aggregated[key] = aggregated.get(key, 0) + visits
+
+    cells = [
+        [x, y, visits]
+        for (x, y), visits in sorted(aggregated.items())
+    ]
+
+    return {
+        "camera_id": snapshots[0]["camera_id"],
+        "grid_w": grid_w,
+        "grid_h": grid_h,
+        "cells": cells,
+        "snapshots_count": len(snapshots),
+    }
+
+
 def get_occupancy():
     with get_connection() as conn:
         with conn.cursor() as cur:
-
             cur.execute(
                 """
                 SELECT
@@ -538,10 +921,7 @@ def get_occupancy_stats():
 
     with get_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT MAX(ts) FROM events"
-            )
-
+            cur.execute("SELECT MAX(ts) FROM events")
             updated_at = cur.fetchone()[0]
 
     return {
@@ -584,4 +964,3 @@ def get_events(from_date=None, to_date=None, camera_id=None):
                 }
                 for row in cur.fetchall()
             ]
-

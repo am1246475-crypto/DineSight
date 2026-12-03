@@ -1,4 +1,6 @@
+
 # src/backend/services/analytics.py
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -10,7 +12,7 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from db import get_connection
+from db import get_connection, get_heatmap_aggregation
 
 
 def get_hourly_traffic(
@@ -91,7 +93,6 @@ def get_table_kpis(
     """Calculates Average Table Occupancy Duration, Turnover Rate, and per-table stats."""
     with get_connection() as conn:
         with conn.cursor() as cur:
-            # Per-table summary
             cur.execute(
                 """
                 SELECT
@@ -120,7 +121,6 @@ def get_table_kpis(
                 for row in cur.fetchall()
             ]
 
-            # Overall averages
             cur.execute(
                 """
                 SELECT
@@ -148,3 +148,125 @@ def get_table_kpis(
                 "tables": per_table,
             }
 
+
+def get_hourly_customer_counts(
+    from_date: Optional[datetime] = None,
+    to_date: Optional[datetime] = None,
+    camera_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Returns hourly customer-count statistics with sample sizes."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    DATE_TRUNC('hour', ts) AS hour_bucket,
+                    ROUND(AVG(customer_count)::numeric, 1),
+                    MAX(customer_count),
+                    COUNT(*)
+                FROM room_counts
+                WHERE (%s::timestamptz IS NULL OR ts >= %s)
+                  AND (%s::timestamptz IS NULL OR ts <= %s)
+                  AND (%s::text IS NULL OR camera_id = %s)
+                GROUP BY hour_bucket
+                ORDER BY hour_bucket
+                """,
+                (from_date, from_date, to_date, to_date, camera_id, camera_id),
+            )
+            return [
+                {
+                    "hour": row[0].isoformat() if row[0] else None,
+                    "avg_customers": float(row[1] or 0),
+                    "max_customers": int(row[2] or 0),
+                    "samples": int(row[3] or 0),
+                }
+                for row in cur.fetchall()
+            ]
+
+
+def get_forecast_history(
+    from_date: Optional[datetime] = None,
+    to_date: Optional[datetime] = None,
+    camera_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Groups historical customer counts by weekday and hour."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    EXTRACT(DOW FROM ts)::int,
+                    EXTRACT(HOUR FROM ts)::int,
+                    ROUND(AVG(customer_count)::numeric, 1),
+                    MAX(customer_count),
+                    COUNT(*)
+                FROM room_counts
+                WHERE (%s::timestamptz IS NULL OR ts >= %s)
+                  AND (%s::timestamptz IS NULL OR ts <= %s)
+                  AND (%s::text IS NULL OR camera_id = %s)
+                GROUP BY 1, 2
+                ORDER BY 1, 2
+                """,
+                (from_date, from_date, to_date, to_date, camera_id, camera_id),
+            )
+            return [
+                {
+                    "day_of_week": int(row[0]),
+                    "hour_of_day": int(row[1]),
+                    "avg_customers": float(row[2] or 0),
+                    "max_customers": int(row[3] or 0),
+                    "samples": int(row[4] or 0),
+                }
+                for row in cur.fetchall()
+            ]
+
+
+def get_table_session_analytics(
+    from_date: Optional[datetime] = None,
+    to_date: Optional[datetime] = None,
+    table_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Returns average session duration by table and party size."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    table_id,
+                    COALESCE(max_people, 1),
+                    COUNT(*),
+                    ROUND(AVG(session_duration_s)::numeric, 1),
+                    COUNT(session_duration_s)
+                FROM table_sessions
+                WHERE session_duration_s IS NOT NULL
+                  AND (%s::timestamptz IS NULL OR started_at >= %s)
+                  AND (%s::timestamptz IS NULL OR started_at <= %s)
+                  AND (%s::text IS NULL OR table_id = %s)
+                GROUP BY table_id, COALESCE(max_people, 1)
+                ORDER BY table_id, COALESCE(max_people, 1)
+                """,
+                (from_date, from_date, to_date, to_date, table_id, table_id),
+            )
+            return [
+                {
+                    "table_id": row[0],
+                    "party_size": int(row[1] or 1),
+                    "sessions": int(row[2] or 0),
+                    "avg_duration_s": float(row[3] or 0),
+                    "samples": int(row[4] or 0),
+                }
+                for row in cur.fetchall()
+            ]
+
+
+def get_heatmap_data(
+    from_date: Optional[datetime] = None,
+    to_date: Optional[datetime] = None,
+    camera_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Returns aggregated heatmap cells for the selected time range."""
+    return get_heatmap_aggregation(
+        from_date=from_date,
+        to_date=to_date,
+        camera_id=camera_id,
+    )
