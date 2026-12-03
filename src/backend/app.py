@@ -1,7 +1,7 @@
-
 import asyncio
+import json
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional, Literal
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Query
@@ -17,7 +17,10 @@ from db import (
     get_table_status,
     get_table_sessions,
     get_room_counts,
+    get_heatmap_aggregation,
+    parse_timestamp,
 )
+from forecasting import generate_occupancy_forecast
 from routes.analytics import router as analytics_router
 from kafka.consumer import DineSightKafkaConsumer  # type: ignore
 
@@ -26,6 +29,16 @@ app.include_router(analytics_router)
 
 # Optional Kafka Consumer instance
 _kafka_consumer: Optional[DineSightKafkaConsumer] = None
+
+
+def build_forecast_payload(hours: int = 3) -> dict:
+    records = get_room_counts()
+    predictions = generate_occupancy_forecast(records, hours=hours)
+    return {
+        "type": "forecast",
+        "hours": hours,
+        "predictions": predictions,
+    }
 
 
 async def broadcast_event_data(event_data: dict):
@@ -62,6 +75,11 @@ async def broadcast_event_data(event_data: dict):
         await manager.broadcast({
             "type": "room_count",
             "data": latest_count,
+        })
+        await manager.broadcast({
+            "type": "forecast",
+            "hours": 3,
+            "predictions": generate_occupancy_forecast(room_counts, hours=3),
         })
 
 
@@ -172,6 +190,40 @@ class Event(BaseModel):
                 raise ValueError(
                     "table_occupied requires a non-negative integer people"
                 )
+
+        return self
+
+
+# =========================
+# Heatmap Schema
+# =========================
+
+class HeatmapPayload(BaseModel):
+    camera_id: str
+    grid: list[int]
+    cells: list[list[int]] = Field(default_factory=list)
+    window_s: int = 60
+    window_start: Optional[datetime] = None
+    timestamp: Optional[datetime] = None
+
+    @model_validator(mode="after")
+    def validate_heatmap_payload(self):
+        if not self.camera_id.strip():
+            raise ValueError("camera_id is required")
+
+        if len(self.grid) != 2 or self.grid[0] <= 0 or self.grid[1] <= 0:
+            raise ValueError("grid must contain two positive integers [grid_w, grid_h]")
+
+        if self.window_s <= 0:
+            raise ValueError("window_s must be greater than zero")
+
+        grid_w, grid_h = self.grid
+        for cell in self.cells:
+            if len(cell) != 3:
+                raise ValueError("each cell must be [x, y, visits]")
+            x, y, visits = cell
+            if not (0 <= x < grid_w) or not (0 <= y < grid_h) or visits < 0:
+                raise ValueError("cell coordinates out of bounds or negative visits")
 
         return self
 
@@ -334,6 +386,88 @@ def read_table_status():
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.get("/tables/wait-estimate")
+def read_wait_estimate():
+    """Estimate wait time when all tables are occupied."""
+    try:
+        statuses = get_table_status()
+        if not statuses:
+            return {
+                "all_busy": False,
+                "wait_minutes": 0,
+                "confidence": "low",
+                "sample_size": 0,
+            }
+
+        any_free = any(item.get("status") != "occupied" for item in statuses)
+        if any_free:
+            return {
+                "all_busy": False,
+                "wait_minutes": 0,
+                "confidence": "high",
+                "sample_size": 0,
+            }
+
+        sessions = get_table_sessions()
+        completed = [
+            s for s in sessions
+            if s.get("ended_at") is not None and s.get("session_duration_s") is not None
+        ]
+
+        if not completed:
+            return {
+                "all_busy": True,
+                "wait_minutes": None,
+                "confidence": "low",
+                "sample_size": 0,
+            }
+
+        now = datetime.now(timezone.utc)
+        best_remaining_s: Optional[float] = None
+        best_sample_size = 0
+
+        for st in statuses:
+            table_id = st.get("table_id")
+            people = st.get("people") or 0
+
+            # Prefer matching table_id + party size, then table_id, then global history
+            relevant = [
+                s for s in completed
+                if s.get("table_id") == table_id
+                and (people <= 0 or s.get("max_people") == people)
+            ]
+            if not relevant:
+                relevant = [s for s in completed if s.get("table_id") == table_id]
+            if not relevant:
+                relevant = completed
+
+            durations = [float(s["session_duration_s"]) for s in relevant]
+            avg_duration_s = sum(durations) / len(durations)
+
+            elapsed_s = 0.0
+            if st.get("since"):
+                since_dt = parse_timestamp(st["since"])
+                elapsed_s = max(0.0, (now - since_dt).total_seconds())
+
+            remaining_s = max(0.0, avg_duration_s - elapsed_s)
+            if best_remaining_s is None or remaining_s < best_remaining_s:
+                best_remaining_s = remaining_s
+                best_sample_size = len(relevant)
+
+        wait_minutes = round((best_remaining_s or 0.0) / 60.0, 1)
+        confidence = "high" if best_sample_size >= 5 else "low"
+
+        return {
+            "all_busy": True,
+            "wait_minutes": wait_minutes,
+            "confidence": confidence,
+            "sample_size": best_sample_size,
+        }
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.get("/tables/history")
 def read_table_history(
     from_date: Optional[datetime] = Query(default=None, alias="from"),
@@ -353,7 +487,7 @@ def read_table_history(
 
 
 # =========================
-# Occupancy Endpoint
+# Occupancy & Forecast Endpoints
 # =========================
 
 @app.get("/occupancy/current")
@@ -361,6 +495,21 @@ def occupancy():
 
     try:
         return get_occupancy_stats()
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/forecast/occupancy")
+def read_occupancy_forecast(
+    hours: int = Query(default=3, ge=1, le=24),
+):
+    try:
+        records = get_room_counts()
+        return generate_occupancy_forecast(records, hours=hours)
+
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -381,6 +530,60 @@ def read_room_count_history(
             from_date=from_date,
             to_date=to_date,
         )
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# =========================
+# Heatmap Endpoints
+# =========================
+
+@app.get("/heatmap")
+def read_heatmap(
+    from_date: Optional[datetime] = Query(default=None, alias="from"),
+    to_date: Optional[datetime] = Query(default=None, alias="to"),
+    camera_id: Optional[str] = None,
+):
+    if from_date is not None and to_date is not None and from_date > to_date:
+        raise HTTPException(
+            status_code=400,
+            detail="'from' timestamp must be earlier than or equal to 'to' timestamp",
+        )
+
+    try:
+        return get_heatmap_aggregation(
+            from_date=from_date,
+            to_date=to_date,
+            camera_id=camera_id,
+        )
+
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/heatmap")
+def create_heatmap(payload: HeatmapPayload):
+    try:
+        event_data = {
+            "camera_id": payload.camera_id,
+            "event_type": "heatmap",
+            "timestamp": payload.timestamp or payload.window_start,
+            "meta": {
+                "grid": payload.grid,
+                "window_s": payload.window_s,
+                "cells": payload.cells,
+                **({"window_start": payload.window_start.isoformat()} if payload.window_start else {}),
+            },
+        }
+        result = save_event(event_data)
+        return {"message": "Heatmap processed", **result}
+
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -418,9 +621,7 @@ async def websocket_live(websocket: WebSocket):
     await manager.connect(websocket)
 
     try:
-        # Send current occupancy immediately after connection
         stats = get_occupancy_stats()
-
         await websocket.send_json({
             "type": "occupancy",
             "current": stats["current"],
@@ -429,8 +630,20 @@ async def websocket_live(websocket: WebSocket):
             "in_room": stats["in_room"],
         })
 
+        await websocket.send_json(build_forecast_payload(hours=3))
+
         while True:
-            await websocket.receive_text()
+            raw_msg = await websocket.receive_text()
+            try:
+                msg = json.loads(raw_msg)
+            except Exception:
+                # Ignore invalid/non-JSON client messages safely
+                continue
+
+            if isinstance(msg, dict) and msg.get("type") == "get_forecast":
+                hours = msg.get("hours", 3)
+                if type(hours) is int and 1 <= hours <= 24:
+                    await websocket.send_json(build_forecast_payload(hours=hours))
 
     except WebSocketDisconnect:
         manager.disconnect(websocket)
@@ -465,5 +678,3 @@ def kafka_metrics():
             "dinesight.events.raw",
         ),
     }
-
-
