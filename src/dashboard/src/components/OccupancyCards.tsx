@@ -5,8 +5,7 @@ import { useCountUp } from "./Widgets";
 import { Skel, useFlash } from "./Kpis";
 import { IconCam, IconIn, IconOut, IconUsers } from "./Icons";
 import { useNow } from "../hooks/useNow";
-
-const clock = (t: number) => new Date(t).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+import { useI18n } from "../i18n";
 
 function Card({ icon, label, source, badge, tone, value, loading, foot }: {
   icon: ReactNode; label: string; source: string; badge?: string; tone: string;
@@ -25,33 +24,40 @@ function Card({ icon, label, source, badge, tone, value, loading, foot }: {
 }
 
 /**
- * Four counters. Two of them answer the same question in different ways and must never be confused:
- *  - People Inside: what the hall camera actually sees right now.
+ * Five counters. Two of them answer the same question in different ways and must never be confused:
+ *  - Customers / Staff: what the hall camera actually sees right now (room_count: meta.customers + meta.staff).
  *  - Entry Counter: what the entrance camera computed (entered - exited).
+ * An old-format room_count (only `people`) still works: it is shown as customers and the staff card says it isn't reported yet.
+ * The difference line compares the entrance counter with the hall TOTAL (customers + staff), because the entrance counts everyone who walks in.
  */
 export function OccupancyCards({ occ, room, status }: { occ?: Occupancy; room?: RoomCountPoint; status: ConnectionStatus }) {
+  const { t, locale } = useI18n();
   const now = useNow(1000);
   const d = discrepancy(occ?.current, room?.count);
   const loading = status === "connecting";
   const age = room ? Math.max(0, Math.round((now - room.t) / 1000)) : null;
+  const ageText = age === null ? "" : age < 60 ? t("t.s", { n: age }) : t("t.min", { n: Math.floor(age / 60) });
+  const clock = (ms: number) => new Date(ms).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  const updated = room ? t("oc.updated", { age: ageText, time: clock(room.t) }) : loading ? undefined : t("oc.waiting");
   return (
-    <section aria-label="Occupancy" className="oc-wrap">
+    <section aria-label={t("nav.overview")} className="oc-wrap">
       <div className="oc-grid">
-        <Card tone="inside" icon={<IconUsers />} label="People Inside" badge="Actual" value={room?.count} loading={loading}
-              source="Hall camera · people visible now"
-              foot={room ? `Updated ${age! < 60 ? `${age}s` : `${Math.floor(age! / 60)}m`} ago (${clock(room.t)})` : loading ? undefined : "Waiting for the hall camera"} />
-        <Card tone="entry" icon={<IconCam />} label="Entry Counter" badge="Computed" value={occ?.current} loading={loading}
-              source="Entrance camera · entered − exited" />
-        <Card tone="enter" icon={<IconIn />} label="Total Entered" value={occ?.entered} loading={loading} source="Entrance camera · since start" />
-        <Card tone="exit" icon={<IconOut />} label="Total Exited" value={occ?.exited} loading={loading} source="Entrance camera · since start" />
+        <Card tone="inside" icon={<IconUsers />} label={t("oc.customers")} badge={t("oc.actual")} value={room?.customers ?? room?.count} loading={loading}
+              source={t("oc.customersSrc")} foot={updated} />
+        <Card tone="staff" icon={<IconUsers />} label={t("oc.staff")} value={room?.staff} loading={loading} source={t("oc.staffSrc")}
+              foot={room && room.staff === undefined ? t("oc.noStaff") : undefined} />
+        <Card tone="entry" icon={<IconCam />} label={t("oc.entry")} badge={t("oc.computed")} value={occ?.current} loading={loading} source={t("oc.entrySrc")} />
+        <Card tone="enter" icon={<IconIn />} label={t("oc.entered")} value={occ?.entered} loading={loading} source={t("oc.sinceStart")} />
+        <Card tone="exit" icon={<IconOut />} label={t("oc.exited")} value={occ?.exited} loading={loading} source={t("oc.sinceStart")} />
       </div>
       {d && (
         <p className={`oc-diff ${d.level}`} role="status">
-          <b>{d.level === "match" ? "Counts match" : `Difference: ${d.diff > 0 ? "+" : ""}${d.diff}`}</b>
+          <b>{d.level === "match" ? t("oc.match") : t("oc.diff", { d: `${d.diff > 0 ? "+" : ""}${d.diff}` })}</b>
           <span>
-            {d.level === "match" && "The entrance counter and the hall camera agree."}
-            {d.diff > 0 && `The entrance counter says ${Math.abs(d.diff)} more than the hall camera sees. Some people may be outside the camera view, or an exit was missed.`}
-            {d.diff < 0 && `The hall camera sees ${Math.abs(d.diff)} more than the entrance counter. An entry may have been missed.`}
+            {d.level === "match" && t("oc.msgMatch")}
+            {d.diff > 0 && t("oc.msgMore", { n: Math.abs(d.diff) })}
+            {d.diff < 0 && t("oc.msgLess", { n: Math.abs(d.diff) })}
+            {room?.staff !== undefined && ` ${t("oc.diffNote")}`}
           </span>
         </p>
       )}

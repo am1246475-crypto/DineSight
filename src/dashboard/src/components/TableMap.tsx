@@ -1,5 +1,8 @@
+import type { ReactNode } from "react";
 import { config } from "../config";
-import { bbox, centroid, fmtDuration, sinceMs, toPoints } from "../lib/tables";
+import { useI18n } from "../i18n";
+import { fmtDur, peopleText } from "../lib/duration";
+import { bbox, centroid, sinceMs, toPoints } from "../lib/tables";
 import type { TableView } from "../types";
 
 // The SVG viewBox has the SAME aspect ratio as the camera frame (16:9 for 768x432), and the wrapper keeps that ratio
@@ -11,7 +14,6 @@ export const isLong = (t: TableView, now: number, limitMin: number) => {
   const d = sinceMs(t.since, now);
   return t.status === "occupied" && d !== null && d >= limitMin * 60_000;
 };
-export const peopleLabel = (n: number) => `${n} ${n === 1 ? "person" : "people"}`;
 
 interface Props {
   tables: TableView[];
@@ -21,12 +23,16 @@ interface Props {
   selected: string | null;
   changed: string[];
   onSelect: (id: string | null) => void;
+  /** camera picture (or anything) drawn under the polygons */
+  backdrop?: ReactNode;
 }
 
-export function TableMap({ tables, now, longMin, filter, selected, changed, onSelect }: Props) {
+export function TableMap({ tables, now, longMin, filter, selected, changed, onSelect, backdrop }: Props) {
+  const { t: tr } = useI18n();
   return (
-    <div className="tmap" style={{ aspectRatio: `${config.frame.w} / ${config.frame.h}` }}>
-      <svg viewBox={`0 0 ${VB_W} ${VB_H}`} preserveAspectRatio="xMidYMid meet" role="img" aria-label="Table map"
+    <div className={`tmap ${backdrop ? "has-bg" : ""}`} style={{ aspectRatio: `${config.frame.w} / ${config.frame.h}` }}>
+      {backdrop}
+      <svg viewBox={`0 0 ${VB_W} ${VB_H}`} preserveAspectRatio="xMidYMid meet" role="img" aria-label={tr("fl.mapAlt")}
            onClick={(e) => { if (e.target === e.currentTarget) onSelect(null); }}>
         {tables.map((t) => {
           const [cx, cy] = centroid(t.polygon);
@@ -34,15 +40,21 @@ export function TableMap({ tables, now, longMin, filter, selected, changed, onSe
           const x = cx * VB_W, y = cy * VB_H;
           const dur = sinceMs(t.since, now);
           const occupied = t.status === "occupied";
+          const people = peopleText(t.people, tr);
+          const durText = dur !== null ? fmtDur(dur, tr) : "";
+          const stateText = t.status === "free" ? tr("fl.free") : tr("fl.unknown");
           // font size: limited by the table height (3 lines) and by its width (the longest line must fit)
-          const widest = Math.max(t.name.length, occupied ? 0.8 * Math.max(peopleLabel(t.people).length, dur !== null ? fmtDuration(dur).length : 0) : 0, 4);
+          const widest = Math.max(t.name.length, occupied ? 0.8 * Math.max(people.length, durText.length) : 0, 4);
           const fs = Math.max(8, Math.min(26, (b.h * VB_H) / 4.2, (b.w * VB_W * 0.86) / (widest * 0.56)));
           const gap = fs * 0.95;
           const cls = [
             "tp", t.status, isLong(t, now, longMin) ? "long" : "", selected === t.id ? "sel" : "", changed.includes(t.id) ? "changed" : "",
             filter !== "all" && filter !== t.status ? "dim" : "",
           ].join(" ");
-          const label = `${t.name}: ${occupied ? `occupied, ${peopleLabel(t.people)}${dur !== null ? `, ${fmtDuration(dur)}` : ""}` : t.status === "free" ? "free" : "status unknown"}`;
+          const label = tr("fl.aTable", {
+            name: t.name,
+            state: occupied ? tr("fl.aOcc", { people: `${people}${durText ? `, ${durText}` : ""}` }) : t.status === "free" ? tr("fl.aFree") : tr("fl.aUnknown"),
+          });
           return (
             <g key={t.id} className={cls} tabIndex={0} role="button" aria-label={label} aria-pressed={selected === t.id}
                onClick={() => onSelect(selected === t.id ? null : t.id)}
@@ -52,9 +64,9 @@ export function TableMap({ tables, now, longMin, filter, selected, changed, onSe
               <g className="tt" textAnchor="middle" dominantBaseline="central" pointerEvents="none">
                 <text x={x} y={occupied ? y - gap : y - gap * 0.5} fontSize={fs} className="tn">{t.name}</text>
                 {occupied ? <>
-                  <text x={x} y={y} fontSize={fs * 0.8} className="ts">{peopleLabel(t.people)}</text>
-                  {dur !== null && <text x={x} y={y + gap * 0.9} fontSize={fs * 0.8} className="ts">{fmtDuration(dur)}</text>}
-                </> : <text x={x} y={y + gap * 0.5} fontSize={fs * 0.8} className="ts">{t.status === "free" ? "Free" : "Unknown"}</text>}
+                  <text x={x} y={y} fontSize={fs * 0.8} className="ts">{people}</text>
+                  {dur !== null && <text x={x} y={y + gap * 0.9} fontSize={fs * 0.8} className="ts">{durText}</text>}
+                </> : <text x={x} y={y + gap * 0.5} fontSize={fs * 0.8} className="ts">{stateText}</text>}
               </g>
             </g>
           );

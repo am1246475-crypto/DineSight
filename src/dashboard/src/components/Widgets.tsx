@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import { useI18n } from "../i18n";
+import { EmptyState } from "./EmptyState";
 
 /** Animates a number from its previous value to the new one. */
 export function useCountUp(v?: number) {
@@ -25,10 +27,11 @@ export function Spark({ values }: { values: number[] }) {
   return <svg className="spark" viewBox="0 0 100 28" preserveAspectRatio="none" aria-hidden="true"><polyline points={pts} fill="none" stroke="currentColor" strokeWidth="2" vectorEffect="non-scaling-stroke" /></svg>;
 }
 
-const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 export function Heatmap({ data }: { data: number[][] }) {
+  const { t, locale } = useI18n();
+  const DAYS = Array.from({ length: 7 }, (_, d) => new Date(2024, 0, 7 + d).toLocaleDateString(locale, { weekday: "short" })); // 7 Jan 2024 was a Sunday
   const max = Math.max(...data.flat(), 1);
-  if (max <= 1 && !data.flat().some(Boolean)) return <p className="empty">No data.</p>;
+  if (max <= 1 && !data.flat().some(Boolean)) return <EmptyState title={t("ch.noData")} hint={t("ch.noDataSub")} />;
   return (
     <div className="heat">
       <span />{Array.from({ length: 24 }, (_, h) => <small key={h}>{h % 3 === 0 ? h : ""}</small>)}

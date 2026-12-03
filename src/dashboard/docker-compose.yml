@@ -1,0 +1,14 @@
+# Dashboard only. Edit the values, then:  docker compose up -d --build
+services:
+  dashboard:
+    build:
+      context: .
+      args: { GIT_SHA: "local" }
+    ports: ["8080:80"]
+    restart: unless-stopped
+    environment:
+      DASHBOARD_API_URL: "http://localhost:8000"
+      # DASHBOARD_API_TOKEN: ""
+      # DASHBOARD_ERROR_ENDPOINT: "http://localhost:8000/client-errors"
+      # DASHBOARD_SHOW_DEMO: "true"
+      # DASHBOARD_CAMERAS: '[{"id":"entrance","name":"Entrance","nameAr":"المدخل","stream":"http://192.168.1.20:8084/entrance"}]'

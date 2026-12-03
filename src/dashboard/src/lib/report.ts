@@ -19,7 +19,7 @@ const esc = (s: unknown) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;"
 const pad = (n: number) => String(n).padStart(2, "0");
 const hhmm = (ms: number) => { const d = new Date(ms); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
 const ddmm = (ms: number) => { const d = new Date(ms); return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}`; };
-const C = { enter: "#0E8A6B", exit: "#B5573A", accent: "#226C86", cap: "#B93A2A", grid: "#D3DDDB", ink: "#12201F", muted: "#566865" };
+const C = { enter: "#0B8A78", exit: "#B8641A", accent: "#1F5BD6", cap: "#C0392B", grid: "#D3DFF0", ink: "#0F1E36", muted: "#52668A" };
 
 // Events come from the backend; their exact field names live in src/types.ts. These readers accept the usual
 // spellings so the report works without importing that type. If a field is missing the traffic chart is skipped.
@@ -124,15 +124,19 @@ export function buildReportHtml(r: ReportInput): string {
   const noData = `<p class="none">${esc(t("rep.noData"))}</p>`;
   const legend = (items: [string, string][]) => `<div class="legend">${items.map(([c, l]) => `<span><i style="background:${c}"></i>${esc(l)}</span>`).join("")}</div>`;
 
+  const hourTxt = hourly.peak ? hourLabel(hourly.peak.hour) : dash;
+  const summary = t("rep.execLine", { inside: r.inside ?? dash, pct: pctCap !== undefined ? `${pctCap}%` : dash, peak: peakInside ?? dash, hour: hourTxt, events: r.events.length });
+
   const body = `
 <header>
-  <div><h1>DineSight</h1><p class="sub">${esc(t("rep.title"))}</p></div>
+  <div class="brand-row"><span class="mark"></span><div><h1>DineSight</h1><p class="sub">${esc(t("rep.title"))}</p></div></div>
   <dl>
     <div><dt>${esc(t("rep.range"))}</dt><dd>${esc(r.rangeLabel)}</dd></div>
     <div><dt>${esc(t("rep.camera"))}</dt><dd>${esc(r.cameraLabel)}</dd></div>
     <div><dt>${esc(t("rep.generated"))}</dt><dd dir="ltr">${esc(stamp)}</dd></div>
   </dl>
 </header>
+<section class="exec"><h2>${esc(t("rep.exec"))}</h2><p>${esc(summary)}</p></section>
 <section class="kpis">
   ${kpi(t("rep.kpiInside"), r.inside, pctCap !== undefined ? t("cap.pct", { pct: pctCap }) : "")}
   ${kpi(t("rep.kpiIn"), entered)}
@@ -164,6 +168,8 @@ export function buildReportHtml(r: ReportInput): string {
 @page{size:A4;margin:14mm}
 *{box-sizing:border-box}
 body{margin:0;color:${C.ink};font:13px/1.5 "IBM Plex Sans","IBM Plex Sans Arabic",Tahoma,Arial,sans-serif;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.brand-row{display:flex;align-items:center;gap:12px}.mark{width:34px;height:34px;border-radius:9px;background:${C.accent};display:inline-block;box-shadow:inset 0 0 0 7px ${C.accent},inset 0 0 0 9px #fff}
+.exec{background:#EEF3FD;border:1px solid ${C.grid};border-inline-start:4px solid ${C.accent};border-radius:10px;padding:10px 14px;margin-bottom:16px;break-inside:avoid}.exec h2{margin:0 0 4px;font-size:12px;color:${C.accent};text-transform:uppercase;letter-spacing:.06em}.exec p{margin:0;font-size:13px;line-height:1.6}
 header{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;border-bottom:2px solid ${C.accent};padding-bottom:10px;margin-bottom:16px}
 h1{margin:0;font-size:24px;color:${C.accent}}.sub{margin:0;color:${C.muted};font-size:15px}
 dl{margin:0;display:flex;gap:18px}dl div{display:grid}dt{color:${C.muted};font-size:11px}dd{margin:0;font-weight:600}

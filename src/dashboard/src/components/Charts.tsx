@@ -1,15 +1,18 @@
 import { Area, AreaChart, Bar, BarChart, CartesianGrid, Legend, ReferenceLine, ResponsiveContainer,
          Scatter, ScatterChart, Tooltip, XAxis, YAxis } from "recharts";
-import { IconPeak } from "./Icons";
+import { useI18n } from "../i18n";
+import { EmptyState } from "./EmptyState";
 import { config } from "../config";
 import type { Analytics } from "../lib/analytics";
 
 const tip = { contentStyle: { background: "var(--surface)", border: "1px solid var(--line)", borderRadius: 8, color: "var(--ink)" } };
-const hm = (t: number) => new Date(t).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
-const Empty = ({ text }: { text: string }) => <p className="empty"><span className="empty-ico"><IconPeak /></span>{text}</p>;
+const hmFor = (locale: string) => (t: number) => new Date(t).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
+const ANIM = { isAnimationActive: true, animationDuration: 600, animationEasing: "ease-out" as const };
 
 export function OccupancyChart({ series, cap }: { series: Analytics["series"]; cap: number }) {
-  if (series.length < 2) return <Empty text="No events in this period." />;
+  const { t, locale } = useI18n();
+  const hm = hmFor(locale);
+  if (series.length < 2) return <EmptyState title={t("ch.noEvents")} hint={t("ch.noEventsSub")} />;
   const top = Math.max(...series.map((s) => s.v));
   const showCap = top >= cap * 0.5; // only draw the capacity line when it is in a readable range
   return (
@@ -25,16 +28,17 @@ export function OccupancyChart({ series, cap }: { series: Analytics["series"]; c
         <XAxis dataKey="t" type="number" domain={["dataMin", "dataMax"]} tickFormatter={hm} stroke="var(--muted)" fontSize={11} />
         <YAxis stroke="var(--muted)" fontSize={11} allowDecimals={false} width={30}
                domain={[0, (m: number) => Math.max(m, showCap ? cap : 0, 4)]} />
-        <Tooltip {...tip} labelFormatter={hm} formatter={(v) => [v, "Occupancy"]} />
-        {showCap && <ReferenceLine y={cap} stroke="var(--bad)" strokeDasharray="5 4" label={{ value: "Capacity", fill: "var(--bad)", fontSize: 11, position: "insideTopLeft" }} />}
-        <Area type="monotone" dataKey="v" stroke="var(--accent)" fill="url(#occFill)" strokeWidth={2.5} isAnimationActive={false} />
+        <Tooltip {...tip} labelFormatter={hm} formatter={(v) => [v, t("ch.occupancy")]} />
+        {showCap && <ReferenceLine y={cap} stroke="var(--bad)" strokeDasharray="5 4" label={{ value: t("ch.capacity"), fill: "var(--bad)", fontSize: 11, position: "insideTopLeft" }} />}
+        <Area type="monotone" dataKey="v" stroke="var(--accent)" fill="url(#occFill)" strokeWidth={2.5} {...ANIM} />
       </AreaChart>
     </ResponsiveContainer></div>
   );
 }
 
 export function HourlyChart({ data }: { data: Analytics["hourly"] }) {
-  if (!data.some((d) => d.enter || d.exit)) return <Empty text="No data." />;
+  const { t } = useI18n();
+  if (!data.some((d) => d.enter || d.exit)) return <EmptyState title={t("ch.noData")} hint={t("ch.noDataSub")} />;
   return (
     <div className="chart"><ResponsiveContainer width="100%" height={240}>
       <BarChart data={data}>
@@ -42,22 +46,23 @@ export function HourlyChart({ data }: { data: Analytics["hourly"] }) {
         <XAxis dataKey="hour" stroke="var(--muted)" fontSize={11} interval={2} />
         <YAxis stroke="var(--muted)" fontSize={11} allowDecimals={false} width={30} />
         <Tooltip {...tip} cursor={{ fill: "var(--line)", opacity: 0.4 }} />
-        <Legend formatter={(v) => (v === "enter" ? "Enter" : "Exit")} />
-        <Bar dataKey="enter" fill="var(--enter)" radius={[3, 3, 0, 0]} isAnimationActive={false} />
-        <Bar dataKey="exit" fill="var(--exit)" radius={[3, 3, 0, 0]} isAnimationActive={false} />
+        <Legend formatter={(v) => (v === "enter" ? t("ch.enter") : t("ch.exit"))} />
+        <Bar dataKey="enter" fill="var(--enter)" radius={[4, 4, 0, 0]} {...ANIM} />
+        <Bar dataKey="exit" fill="var(--exit)" radius={[4, 4, 0, 0]} {...ANIM} />
       </BarChart>
     </ResponsiveContainer></div>
   );
 }
 
 export function CamerasPanel({ cameras }: { cameras: Analytics["cameras"] }) {
-  if (!cameras.length) return <Empty text="No data." />;
+  const { t } = useI18n();
+  if (!cameras.length) return <EmptyState title={t("ch.noData")} hint={t("ch.noDataSub")} />;
   const max = Math.max(...cameras.map((c) => c.enter + c.exit), 1);
   return (
     <ul className="cams">
       {cameras.map((c) => (
         <li key={c.id}>
-          <div><b>{c.id}</b><span>{c.enter} in · {c.exit} out</span></div>
+          <div><b>{c.id}</b><span>{t("ch.inOut", { e: c.enter, x: c.exit })}</span></div>
           <div className="bar"><i className="e" style={{ width: `${(c.enter / max) * 100}%` }} /><i className="x" style={{ width: `${(c.exit / max) * 100}%` }} /></div>
         </li>
       ))}
@@ -67,7 +72,8 @@ export function CamerasPanel({ cameras }: { cameras: Analytics["cameras"] }) {
 
 /** Where people cross the virtual line (meta.anchor, in frame pixels): helps you tune the line. */
 export function CrossingMap({ points }: { points: Analytics["crossings"] }) {
-  if (!points.length) return <Empty text="No crossing points." />;
+  const { t } = useI18n();
+  if (!points.length) return <EmptyState title={t("ch.noCross")} hint={t("ch.noDataSub")} />;
   const { w, h } = config.frame;
   return (
     <div className="chart"><ResponsiveContainer width="100%" height={240}>
@@ -77,8 +83,8 @@ export function CrossingMap({ points }: { points: Analytics["crossings"] }) {
         <YAxis type="number" dataKey="y" domain={[0, h]} reversed stroke="var(--muted)" fontSize={11} width={30} />
         <ReferenceLine x={w * config.lineX} stroke="var(--warn)" strokeDasharray="4 4" />
         <Tooltip {...tip} cursor={{ strokeDasharray: "3 3" }} />
-        <Scatter data={points.filter((p) => p.type === "enter")} fill="var(--enter)" fillOpacity={0.7} isAnimationActive={false} />
-        <Scatter data={points.filter((p) => p.type === "exit")} fill="var(--exit)" fillOpacity={0.7} isAnimationActive={false} />
+        <Scatter data={points.filter((p) => p.type === "enter")} fill="var(--enter)" fillOpacity={0.7} {...ANIM} />
+        <Scatter data={points.filter((p) => p.type === "exit")} fill="var(--exit)" fillOpacity={0.7} {...ANIM} />
       </ScatterChart>
     </ResponsiveContainer></div>
   );

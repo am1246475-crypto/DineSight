@@ -20,9 +20,11 @@ export interface Occupancy {
 /** WebSocket /ws/live: three message types (all normalized in lib/normalize.ts before they reach the UI). */
 export interface OccupancyMessage extends Occupancy { type: "occupancy" }
 /** People currently visible by the hall camera (the "real" count, as opposed to the entrance-computed one). */
-export interface RoomCountMessage { type: "room_count"; count: number; t: number /* epoch ms */ }
+export interface RoomCountMessage { type: "room_count"; count: number; customers?: number; staff?: number; t: number /* epoch ms */ }
 export interface TableMessage { type: "table"; tables: TableState[] }
-export type LiveMessage = OccupancyMessage | RoomCountMessage | TableMessage;
+/** Sent when new predictions are ready. With `hours` + `result` the cache is patched; without them the forecast is refetched. */
+export interface ForecastMessage { type: "forecast"; hours?: number; result?: ForecastResult }
+export type LiveMessage = OccupancyMessage | RoomCountMessage | TableMessage | ForecastMessage;
 
 export interface EventsQuery {
   from?: string;
@@ -55,5 +57,34 @@ export interface TableView extends TableLayout {
   since: string | null;
 }
 
-/** One sample of the hall-camera people count. */
-export interface RoomCountPoint { t: number; count: number }
+/**
+ * One sample of the hall-camera people count.
+ * `count` = everybody the camera sees; `customers` / `staff` are the split (absent while the CV still sends the old `people`-only event).
+ */
+export interface RoomCountPoint { t: number; count: number; customers?: number; staff?: number }
+
+/** GET /forecast/occupancy?hours=N: one predicted hour. `t` is epoch ms (the API sends `ts` as ISO). */
+export interface ForecastPoint { t: number; predicted: number; lower: number; upper: number }
+export interface ForecastResult { points: ForecastPoint[]; /** true when the backend says the model ran on generated data, not real history */ synthetic: boolean }
+
+/** GET /tables/wait-estimate */
+export type Confidence = "high" | "medium" | "low";
+export interface WaitEstimate {
+  allBusy: boolean;
+  /** null = all tables are busy but the backend has no estimate (no history). Never invented here. */
+  waitMinutes: number | null;
+  confidence: Confidence | null;
+  sampleSize: number;
+}
+
+/** GET /heatmap: cells summed over the selected period. Cells are [x, y, value] on a w x h grid, only non-zero ones. */
+export interface HeatmapData {
+  w: number; h: number;
+  cells: [number, number, number][];
+  max: number; total: number;
+  /** how many 60 s snapshots were summed (0 when the backend sends pre-aggregated cells without saying) */
+  windows: number;
+  /** rows/cells that failed validation and were left out */
+  dropped: number;
+}
+export interface HeatmapQuery { from: string; to: string; cameraId: string }

@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
+import { useI18n } from "../i18n";
 import type { TableView } from "../types";
 
-interface Toast { key: number; tone: "free" | "occupied"; text: string }
+interface Toast { key: number; tone: "free" | "occupied"; name: string; people: number }
 
 /** Small notices when a table changes state. The first load of the statuses is not announced. */
 export function TableToasts({ tables }: { tables: TableView[] }) {
+  const { t } = useI18n();
   const prev = useRef<Record<string, string>>();
   const seq = useRef(0);
   const [items, setItems] = useState<Toast[]>([]);
@@ -19,8 +21,7 @@ export function TableToasts({ tables }: { tables: TableView[] }) {
     for (const t of tables) {
       if (t.status === "unknown" || !before[t.id] || before[t.id] === t.status) continue;
       fresh.push({
-        key: ++seq.current, tone: t.status,
-        text: t.status === "occupied" ? `${t.name} is now occupied${t.people ? ` by ${t.people}` : ""}` : `${t.name} is now free`,
+        key: ++seq.current, tone: t.status, name: t.name, people: t.people,
       });
     }
     if (!fresh.length) return;
@@ -30,7 +31,7 @@ export function TableToasts({ tables }: { tables: TableView[] }) {
 
   return (
     <div className="toasts" aria-live="polite">
-      {items.map((i) => <div key={i.key} className={`toast ${i.tone}`}>{i.text}</div>)}
+      {items.map((i) => <div key={i.key} className={`toast ${i.tone}`}>{i.tone === "free" ? t("toast.free", { name: i.name }) : i.people ? t("toast.occBy", { name: i.name, n: i.people }) : t("toast.occ", { name: i.name })}</div>)}
     </div>
   );
 }
