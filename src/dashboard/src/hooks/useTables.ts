@@ -4,11 +4,13 @@ import { getTableLayout, getTableStatus } from "../api/client";
 import { mergeTables } from "../lib/tables";
 
 /**
- * GET /tables (geometry, rarely changes) + GET /tables/status (live state).
+ * GET /tables (geometry) + GET /tables/status (live state).
  * The WebSocket patches the status cache directly; the 30 s poll is only a safety net.
+ * The layout is re-checked every 20 s and when the tab regains focus, and useLive refetches it as soon as a message names an unknown
+ * table, so moving, adding or removing a table shows up within seconds (it used to be cached for 5 minutes).
  */
 export function useTables() {
-  const layout = useQuery({ queryKey: ["tables", "layout"], queryFn: getTableLayout, staleTime: 5 * 60_000 });
+  const layout = useQuery({ queryKey: ["tables", "layout"], queryFn: getTableLayout, staleTime: 10_000, refetchInterval: 20_000, refetchOnWindowFocus: true });
   const status = useQuery({ queryKey: ["tables", "status"], queryFn: getTableStatus, refetchInterval: 30_000 });
   const tables = useMemo(() => mergeTables(layout.data ?? [], status.data), [layout.data, status.data]);
   return {

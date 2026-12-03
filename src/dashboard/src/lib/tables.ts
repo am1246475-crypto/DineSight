@@ -75,7 +75,11 @@ export function discrepancy(entrance: number | undefined, hall: number | undefin
   return { diff, level: diff === 0 ? "match" : Math.abs(diff) <= 2 ? "minor" : "major" } as const;
 }
 
-export interface Alert { id: string; level: "warn" | "bad"; title: string; detail: string }
+export interface Alert {
+  id: string; level: "warn" | "bad"; title: string; detail: string;
+  /** translation keys + values (ms = a duration in milliseconds, formatted by the UI in the current language) */
+  tk?: string; dk?: string; vars?: Record<string, string | number>;
+}
 
 /** Average and longest time the currently seated tables have been occupied. */
 export function tableStats(tables: TableView[], now: number) {
@@ -95,13 +99,16 @@ export function buildAlerts(i: { tables: TableView[]; now: number; longMin: numb
   for (const t of i.tables) {
     const d = sinceMs(t.since, i.now);
     if (t.status === "occupied" && d !== null && d >= i.longMin * 60_000)
-      out.push({ id: `long-${t.id}`, level: "warn", title: `${t.name} has been occupied for ${fmtDuration(d)}`, detail: `Longer than your ${i.longMin} minute limit.` });
+      out.push({ id: `long-${t.id}`, level: "warn", title: `${t.name} has been occupied for ${fmtDuration(d)}`, detail: `Longer than your ${i.longMin} minute limit.`,
+        tk: "al.long.t", dk: "al.long.d", vars: { name: t.name, ms: d, min: i.longMin } });
   }
   const gap = discrepancy(i.entrance, i.hall);
   if (gap && gap.level === "major")
-    out.push({ id: "gap", level: "warn", title: `Entrance and hall counts differ by ${Math.abs(gap.diff)}`, detail: gap.diff > 0 ? "People may be outside the hall camera view, or an exit was missed." : "An entry may have been missed at the entrance." });
+    out.push({ id: "gap", level: "warn", title: `Entrance and hall counts differ by ${Math.abs(gap.diff)}`, detail: gap.diff > 0 ? "People may be outside the hall camera view, or an exit was missed." : "An entry may have been missed at the entrance.",
+      tk: "al.gap.t", dk: gap.diff > 0 ? "al.gap.more" : "al.gap.less", vars: { n: Math.abs(gap.diff) } });
   if (i.hallAt && i.now - i.hallAt > 90_000)
-    out.push({ id: "stale", level: "bad", title: "Hall camera has stopped reporting", detail: `Last count was ${fmtDuration(i.now - i.hallAt)} ago. Check the camera and the CV process.` });
+    out.push({ id: "stale", level: "bad", title: "Hall camera has stopped reporting", detail: `Last count was ${fmtDuration(i.now - i.hallAt)} ago. Check the camera and the CV process.`,
+      tk: "al.stale.t", dk: "al.stale.d", vars: { ms: i.now - i.hallAt } });
   return out.sort((a, b) => (a.level === b.level ? 0 : a.level === "bad" ? -1 : 1));
 }
 

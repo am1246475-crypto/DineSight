@@ -1,7 +1,8 @@
-import { config } from "../config";
-import type { ConnectionStatus, CountEvent, EventsQuery, LiveMessage, Occupancy, RoomCountPoint, TableLayout, TableState } from "../types";
-import { normalizeEvents, normalizeRoomHistory, normalizeTableLayout, normalizeTableStatus, parseLiveMessage } from "../lib/normalize";
-import { mockEvents, mockLive, mockOccupancy, mockRoomHistory, mockTableLayout, mockTableStatus } from "./mock";
+import { config, snapshotTemplate, wsUrl } from "../config";
+import type { ConnectionStatus, CountEvent, EventsQuery, ForecastResult, HeatmapData, HeatmapQuery, LiveMessage, Occupancy, RoomCountPoint, TableLayout, TableState, WaitEstimate } from "../types";
+import { normalizeEvents, normalizeForecast, normalizeRoomHistory, normalizeTableLayout, normalizeTableStatus, normalizeWaitEstimate, parseLiveMessage, rec } from "../lib/normalize";
+import { normalizeHeatmap } from "../lib/heatmap";
+import { mockEvents, mockForecast, mockHeatmap, mockLive, mockOccupancy, mockRoomHistory, mockSnapshot, mockTableLayout, mockTableStatus, mockWaitEstimate } from "./mock";
 
 export class ApiError extends Error {
   constructor(public status: number, message: string, public path = "") {
@@ -13,7 +14,7 @@ async function http<T>(path: string, params?: URLSearchParams): Promise<T> {
   const qs = params && params.toString() ? `?${params}` : "";
   let res: Response;
   try {
-    res = await fetch(`${config.apiUrl}${path}${qs}`, { headers: { Accept: "application/json" } });
+    res = await fetch(`${config.apiUrl}${path}${qs}`, { headers: { Accept: "application/json", ...(config.apiToken ? { Authorization: `Bearer ${config.apiToken}` } : {}) } });
   } catch {
     throw new ApiError(0, "Cannot reach the server", path); // network down / CORS / backend not running
   }
@@ -62,6 +63,38 @@ export const getRoomHistory = async (): Promise<RoomCountPoint[]> => {
   return points;
 };
 
+/** GET /forecast/occupancy?hours=N: predicted people per hour with lower/upper bounds. */
+export const getForecast = async (hours: number): Promise<ForecastResult> => {
+  if (config.useMock) return mockForecast(hours);
+  const raw = await http<unknown>("/forecast/occupancy", new URLSearchParams({ hours: String(hours) }));
+  if (!Array.isArray(raw) && Object.keys(rec(raw)).length === 0) throw new ApiError(500, "Unexpected /forecast/occupancy response", "/forecast/occupancy");
+  const { result, dropped } = normalizeForecast(raw);
+  if (dropped) console.warn(`[api] dropped ${dropped} malformed point(s) from /forecast/occupancy`);
+  return result;
+};
+
+/** GET /tables/wait-estimate: is a table free, and if not, how long until one is. */
+export const getWaitEstimate = async (): Promise<WaitEstimate> => {
+  if (config.useMock) return mockWaitEstimate();
+  const est = normalizeWaitEstimate(await http<unknown>("/tables/wait-estimate"));
+  if (!est) throw new ApiError(500, "Unexpected /tables/wait-estimate response", "/tables/wait-estimate");
+  return est;
+};
+
+/** GET /heatmap?from&to&camera_id: visit counts per grid cell, summed over the period. */
+export const getHeatmap = async ({ from, to, cameraId }: HeatmapQuery): Promise<HeatmapData> => {
+  if (config.useMock) return mockHeatmap({ from, to, cameraId });
+  const p = new URLSearchParams({ from, to, camera_id: cameraId });
+  const data = normalizeHeatmap(await http<unknown>("/heatmap", p));
+  if (!data) throw new ApiError(500, "Unexpected /heatmap response", "/heatmap");
+  if (data.dropped) console.warn(`[api] dropped ${data.dropped} invalid heatmap cell(s)/window(s)`);
+  return data;
+};
+
+/** URL of the clean background frame of a camera (CV-1 snapshot.py saves one per camera). Used by the Heatmap canvas. */
+export const getSnapshotUrl = (cameraId: string): string =>
+  config.useMock ? mockSnapshot() : snapshotTemplate().replace("{camera_id}", encodeURIComponent(cameraId));
+
 export interface LiveConnection {
   close: () => void;
   /** Skip the backoff wait and reconnect right now ("Retry now" button). */
@@ -94,7 +127,8 @@ export function connectLive(
     detach(ws);
     try { ws?.close(); } catch { /* already closed */ }
     onStatus("connecting");
-    const sock = new WebSocket(`${config.apiUrl.replace(/^http/, "ws")}/ws/live`);
+    // browsers cannot set headers on a WebSocket, so the token goes in the query string
+    const sock = new WebSocket(`${wsUrl("/ws/live")}${config.apiToken ? `?token=${encodeURIComponent(config.apiToken)}` : ""}`);
     ws = sock;
     sock.onopen = () => { attempt = 0; onStatus("live"); };
     sock.onmessage = (e) => {

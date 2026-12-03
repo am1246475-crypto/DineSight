@@ -1,65 +1,94 @@
 import { useMemo, useState } from "react";
-import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis, type TooltipProps } from "recharts";
+import { Area, CartesianGrid, ComposedChart, Line, ReferenceDot, ResponsiveContainer, Tooltip, XAxis, YAxis, type TooltipProps } from "recharts";
 import { useNow } from "../hooks/useNow";
 import type { useRoomHistory } from "../hooks/useRoomHistory";
+import { useI18n, type StringKey } from "../i18n";
 import type { RoomCountPoint } from "../types";
+import { EmptyState } from "./EmptyState";
 import { IconPeak } from "./Icons";
 import { ErrorBox, SkeletonBox } from "./States";
 
-const RANGES = [["1h", "1 hour", 3600_000], ["6h", "6 hours", 6 * 3600_000], ["24h", "24 hours", 24 * 3600_000], ["all", "All", Infinity]] as const;
+const DAY = 24 * 3600_000;
+const RANGES = [["1h", "rc.r1h", 3600_000], ["6h", "rc.r6h", 6 * 3600_000], ["24h", "rc.r24h", DAY], ["all", "rc.rall", Infinity]] as const satisfies readonly (readonly [string, StringKey, number])[];
 type R = (typeof RANGES)[number][0];
 
-const hm = (t: number) => new Date(t).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
-const hms = (t: number) => new Date(t).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-const day = (t: number) => new Date(t).toLocaleDateString("en-GB", { day: "2-digit", month: "short" });
+interface Row { t: number; count?: number; yday?: number }
 
-function Tip({ active, payload }: TooltipProps<number, string>) {
-  const p = payload?.[0]?.payload as RoomCountPoint | undefined;
-  if (!active || !p) return null;
-  return (
-    <div className="chart-tip">
-      <b>{p.count} {p.count === 1 ? "person" : "people"}</b>
-      <span>{hms(p.t)} · {day(p.t)}</span>
-    </div>
-  );
-}
-
-/** People inside the hall (hall camera) over time. Data: GET /room-count/history, extended live by WebSocket "room_count". */
+/** People inside the hall (hall camera) over time, with an optional line for the same time yesterday. Data: GET /room-count/history + WebSocket "room_count". */
 export function RoomCountChart({ query }: { query: ReturnType<typeof useRoomHistory> }) {
+  const { t, locale } = useI18n();
   const [range, setRange] = useState<R>("6h");
+  const [cmp, setCmp] = useState(false);
   const now = useNow(30_000);
   const span = RANGES.find((r) => r[0] === range)![2];
   const all = query.data;
+
+  const hm = (x: number) => new Date(x).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
+  const hms = (x: number) => new Date(x).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  const day = (x: number) => new Date(x).toLocaleDateString(locale, { day: "2-digit", month: "short" });
+
   const pts = useMemo(() => (all ?? []).filter((p) => p.t >= now - span), [all, now, span]);
+  // yesterday's samples, moved forward 24 h so they line up with today's x axis. Only when yesterday really has data in this window.
+  const yday = useMemo<RoomCountPoint[]>(() => {
+    if (!cmp || !all || !Number.isFinite(span)) return [];
+    return all.filter((p) => p.t >= now - DAY - span && p.t <= now - DAY).map((p) => ({ ...p, t: p.t + DAY }));
+  }, [all, cmp, now, span]);
+  const rows = useMemo<Row[]>(() => {
+    const m = new Map<number, Row>();
+    for (const p of pts) m.set(p.t, { t: p.t, count: p.count });
+    for (const p of yday) m.set(p.t, { ...(m.get(p.t) ?? { t: p.t }), yday: p.count });
+    return [...m.values()].sort((a, b) => a.t - b.t);
+  }, [pts, yday]);
+
   const stat = useMemo(() => {
     if (!pts.length) return null;
+    const peakPt = pts.reduce((a, b) => (b.count > a.count ? b : a));
     const v = pts.map((p) => p.count);
-    return { last: pts[pts.length - 1], peak: Math.max(...v), low: Math.min(...v), avg: v.reduce((s, x) => s + x, 0) / v.length };
+    return { last: pts[pts.length - 1], peak: peakPt, low: Math.min(...v), avg: v.reduce((s, x) => s + x, 0) / v.length };
   }, [pts]);
 
+  function Tip({ active, payload }: TooltipProps<number, string>) {
+    const p = payload?.[0]?.payload as Row | undefined;
+    if (!active || !p) return null;
+    return (
+      <div className="chart-tip">
+        {p.count !== undefined && <b>{t(p.count === 1 ? "rc.person" : "rc.persons", { n: p.count })}</b>}
+        {p.yday !== undefined && <span>{t("rc.yday")}: {p.yday}</span>}
+        <span>{hms(p.t)} · {day(p.t)}</span>
+      </div>
+    );
+  }
+
+  const canCompare = Number.isFinite(span);
   return (
-    <section className="card" aria-label="Room count">
+    <section className="card" aria-label={t("rc.label")}>
       <div className="sec-head">
-        <h2><IconPeak /> People inside over time</h2>
-        <div className="chips" role="group" aria-label="Time range">
-          {RANGES.map(([k, l]) => <button key={k} className={`chip ${range === k ? "on" : ""}`} aria-pressed={range === k} onClick={() => setRange(k)}>{l}</button>)}
+        <h2><IconPeak /> {t("rc.title")}</h2>
+        <div className="sec-r">
+          {canCompare && <button className={`chip ${cmp ? "on" : ""}`} aria-pressed={cmp} onClick={() => setCmp(!cmp)}>{t("rc.cmp")}</button>}
+          <div className="chips" role="group" aria-label={t("range.label")}>
+            {RANGES.map(([k, l]) => <button key={k} className={`chip ${range === k ? "on" : ""}`} aria-pressed={range === k} onClick={() => setRange(k)}>{t(l)}</button>)}
+          </div>
         </div>
       </div>
-      {query.isError && !all ? <ErrorBox title="Couldn't load the room count history" error={query.error} onRetry={() => query.refetch()} busy={query.isFetching} />
-        : query.isLoading ? <SkeletonBox height={260} label="Loading chart" />
-        : !pts.length ? <p className="empty"><span className="empty-ico"><IconPeak /></span>{all?.length ? "No samples in this time range. Try a longer one." : "No room count data yet."}</p>
+      {query.isError && !all ? <ErrorBox title={t("rc.loadErr")} error={query.error} onRetry={() => query.refetch()} busy={query.isFetching} />
+        : query.isLoading ? <SkeletonBox height={260} label={t("rc.loading")} />
+        : !pts.length ? <EmptyState title={all?.length ? t("rc.noRange") : t("rc.none")} hint={all?.length ? t("rc.noRangeSub") : t("rc.noneSub")} />
         : <>
-          {query.isError && <p className="warn-box" role="alert"><span>Could not refresh the history; showing the last data received.</span><button className="ghost" onClick={() => query.refetch()}>Try again</button></p>}
+          {query.isError && <p className="warn-box" role="alert"><span>{t("rc.stale")}</span><button className="ghost" onClick={() => query.refetch()}>{t("fl.tryAgain")}</button></p>}
           {stat && (
             <div className="rc-stats">
-              <div><span>Latest</span><b>{stat.last.count}</b><small>at {hms(stat.last.t)}</small></div>
-              <div><span>Peak</span><b>{stat.peak}</b></div>
-              <div><span>Lowest</span><b>{stat.low}</b></div>
-              <div><span>Average</span><b>{stat.avg.toFixed(1)}</b></div>
+              <div><span>{t("rc.latest")}</span><b>{stat.last.count}</b><small>{t("rc.at", { time: hms(stat.last.t) })}</small></div>
+              <div><span>{t("rc.peak")}</span><b>{stat.peak.count}</b><small>{t("rc.at", { time: hm(stat.peak.t) })}</small></div>
+              <div><span>{t("rc.low")}</span><b>{stat.low}</b></div>
+              <div><span>{t("rc.avg")}</span><b>{stat.avg.toFixed(1)}</b></div>
             </div>
           )}
+          {cmp && (
+            <p className="rc-legend"><span><i />{t("rc.now")}</span><span><i className="cmp" />{yday.length ? t("rc.yday") : `${t("rc.yday")}: ${t("ks.noCmp")}`}</span></p>
+          )}
           <div className="chart"><ResponsiveContainer width="100%" height={260}>
-            <AreaChart data={pts} margin={{ top: 8, right: 12, bottom: 4, left: 0 }}>
+            <ComposedChart data={rows} margin={{ top: 8, right: 12, bottom: 4, left: 0 }}>
               <defs>
                 <linearGradient id="rcFill" x1="0" y1="0" x2="0" y2="1">
                   <stop offset="0%" stopColor="var(--accent)" stopOpacity={0.45} />
@@ -67,14 +96,18 @@ export function RoomCountChart({ query }: { query: ReturnType<typeof useRoomHist
                 </linearGradient>
               </defs>
               <CartesianGrid stroke="var(--line)" vertical={false} />
-              <XAxis dataKey="t" type="number" scale="time" domain={["dataMin", "dataMax"]} tickFormatter={hm} minTickGap={48}
-                     stroke="var(--muted)" fontSize={11} />
+              <XAxis dataKey="t" type="number" scale="time" domain={["dataMin", "dataMax"]} tickFormatter={hm} minTickGap={48} stroke="var(--muted)" fontSize={11} />
               <YAxis stroke="var(--muted)" fontSize={11} allowDecimals={false} width={44} domain={[0, (m: number) => Math.max(m, 4)]}
-                     label={{ value: "People", angle: -90, position: "insideLeft", fill: "var(--muted)", fontSize: 11 }} />
+                     label={{ value: t("rc.people"), angle: -90, position: "insideLeft", fill: "var(--muted)", fontSize: 11 }} />
               <Tooltip content={<Tip />} />
-              <Area type="stepAfter" dataKey="count" stroke="var(--accent)" fill="url(#rcFill)" strokeWidth={2.5} isAnimationActive={false}
-                    activeDot={{ r: 5 }} />
-            </AreaChart>
+              <Area type="stepAfter" dataKey="count" stroke="var(--accent)" fill="url(#rcFill)" strokeWidth={2.5} connectNulls
+                    isAnimationActive animationDuration={600} activeDot={{ r: 5 }} />
+              {yday.length > 0 && <Line type="stepAfter" dataKey="yday" stroke="var(--muted)" strokeDasharray="5 4" strokeWidth={1.8} dot={false} connectNulls isAnimationActive={false} />}
+              {stat && stat.peak.count > 0 && (
+                <ReferenceDot x={stat.peak.t} y={stat.peak.count} r={5} fill="var(--warn)" stroke="var(--surface)" strokeWidth={2}
+                              label={{ value: t("rc.peakAt", { n: stat.peak.count }), position: "top", fill: "var(--warn)", fontSize: 11 }} />
+              )}
+            </ComposedChart>
           </ResponsiveContainer></div>
         </>}
     </section>
