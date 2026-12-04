@@ -100,7 +100,7 @@ def get_table_kpis(
                     COUNT(*) AS total_sessions,
                     ROUND(AVG(EXTRACT(EPOCH FROM (COALESCE(ended_at, NOW()) - started_at)) / 60.0)::numeric, 1) AS avg_duration_minutes,
                     ROUND(MAX(EXTRACT(EPOCH FROM (COALESCE(ended_at, NOW()) - started_at)) / 60.0)::numeric, 1) AS max_duration_minutes,
-                    ROUND(AVG(COALESCE(max_people, 1))::numeric, 1) AS avg_people
+                    ROUND(AVG(COALESCE(NULLIF(max_people, 0), 1))::numeric, 1) AS avg_people
                 FROM table_sessions
                 WHERE (%s::timestamptz IS NULL OR started_at >= %s)
                   AND (%s::timestamptz IS NULL OR started_at <= %s)

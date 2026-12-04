@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 from datetime import datetime, timezone
 from typing import Optional, Literal
@@ -19,24 +20,53 @@ from db import (
     get_room_counts,
     get_heatmap_aggregation,
     parse_timestamp,
+    close_connection,
 )
-from forecasting import generate_occupancy_forecast
+from forecasting import generate_occupancy_forecast, evaluate_mae
 from routes.analytics import router as analytics_router
 from kafka.consumer import DineSightKafkaConsumer  # type: ignore
 
 app = FastAPI(title="DineSight API")
 app.include_router(analytics_router)
 
+logger = logging.getLogger("dinesight.api")
+
 # Optional Kafka Consumer instance
 _kafka_consumer: Optional[DineSightKafkaConsumer] = None
 
 
-def build_forecast_payload(hours: int = 3) -> dict:
-    records = get_room_counts()
+def _validate_time_range(from_date, to_date):
+    """Reject reversed time ranges with a clear 400 instead of empty data."""
+    if (
+        from_date is not None
+        and to_date is not None
+        and from_date > to_date
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "'from' timestamp must be earlier than or equal to "
+                "'to' timestamp"
+            ),
+        )
+
+
+def _internal_error(context: str, exc: Exception) -> HTTPException:
+    """Log the real cause but do not leak SQL details to API clients."""
+    logger.exception("%s failed", context)
+    return HTTPException(
+        status_code=500,
+        detail="Internal server error",
+    )
+
+
+def build_forecast_payload(hours: int = 3, camera_id: Optional[str] = None) -> dict:
+    records = get_room_counts(camera_id=camera_id)
     predictions = generate_occupancy_forecast(records, hours=hours)
     return {
         "type": "forecast",
         "hours": hours,
+        "camera_id": camera_id,
         "predictions": predictions,
     }
 
@@ -70,7 +100,8 @@ async def broadcast_event_data(event_data: dict):
         })
 
     elif event_type == "room_count":
-        room_counts = get_room_counts()
+        camera_id = event_data.get("camera_id")
+        room_counts = get_room_counts(camera_id=camera_id)
         latest_count = room_counts[0] if room_counts else None
         await manager.broadcast({
             "type": "room_count",
@@ -79,6 +110,7 @@ async def broadcast_event_data(event_data: dict):
         await manager.broadcast({
             "type": "forecast",
             "hours": 3,
+            "camera_id": camera_id,
             "predictions": generate_occupancy_forecast(room_counts, hours=3),
         })
 
@@ -115,6 +147,8 @@ def shutdown_event():
     global _kafka_consumer
     if _kafka_consumer:
         _kafka_consumer.stop()
+
+    close_connection()
 
 
 # Allow Dashboard to communicate with the backend
@@ -465,7 +499,7 @@ def read_wait_estimate():
         }
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error("wait-estimate", e) from e
 
 
 @app.get("/tables/history")
@@ -475,6 +509,8 @@ def read_table_history(
     table_id: Optional[str] = None,
 ):
 
+    _validate_time_range(from_date, to_date)
+
     try:
         return get_table_sessions(
             from_date=from_date,
@@ -483,7 +519,7 @@ def read_table_history(
         )
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error("table-history", e) from e
 
 
 # =========================
@@ -503,16 +539,54 @@ def occupancy():
 @app.get("/forecast/occupancy")
 def read_occupancy_forecast(
     hours: int = Query(default=3, ge=1, le=24),
+    camera_id: Optional[str] = Query(default=None, min_length=1),
 ):
     try:
-        records = get_room_counts()
+        records = get_room_counts(camera_id=camera_id)
         return generate_occupancy_forecast(records, hours=hours)
 
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error("forecast/occupancy", e) from e
+
+
+@app.get("/forecast/accuracy")
+def read_forecast_accuracy(
+    from_date: Optional[datetime] = Query(default=None, alias="from"),
+    to_date: Optional[datetime] = Query(default=None, alias="to"),
+    camera_id: Optional[str] = Query(default=None, min_length=1),
+    test_ratio: float = Query(default=0.2, gt=0.0, lt=1.0),
+):
+    """Evaluate the baseline forecaster with a chronological held-out split."""
+    _validate_time_range(from_date, to_date)
+
+    try:
+        records = get_room_counts(
+            from_date=from_date,
+            to_date=to_date,
+            camera_id=camera_id,
+        )
+        result = evaluate_mae(
+            records,
+            test_ratio=test_ratio,
+            is_synthetic=False,
+        )
+
+        return {
+            "camera_id": camera_id,
+            "from": from_date.isoformat() if from_date else None,
+            "to": to_date.isoformat() if to_date else None,
+            "test_ratio": test_ratio,
+            **result,
+        }
+
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+    except Exception as e:
+        raise _internal_error("forecast/accuracy", e) from e
 
 
 # =========================
@@ -523,16 +597,20 @@ def read_occupancy_forecast(
 def read_room_count_history(
     from_date: Optional[datetime] = Query(default=None, alias="from"),
     to_date: Optional[datetime] = Query(default=None, alias="to"),
+    camera_id: Optional[str] = Query(default=None, min_length=1),
 ):
+
+    _validate_time_range(from_date, to_date)
 
     try:
         return get_room_counts(
             from_date=from_date,
             to_date=to_date,
+            camera_id=camera_id,
         )
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error("room-count/history", e) from e
 
 
 # =========================
@@ -543,13 +621,9 @@ def read_room_count_history(
 def read_heatmap(
     from_date: Optional[datetime] = Query(default=None, alias="from"),
     to_date: Optional[datetime] = Query(default=None, alias="to"),
-    camera_id: Optional[str] = None,
+    camera_id: Optional[str] = Query(default=None, min_length=1),
 ):
-    if from_date is not None and to_date is not None and from_date > to_date:
-        raise HTTPException(
-            status_code=400,
-            detail="'from' timestamp must be earlier than or equal to 'to' timestamp",
-        )
+    _validate_time_range(from_date, to_date)
 
     try:
         return get_heatmap_aggregation(
@@ -559,10 +633,10 @@ def read_heatmap(
         )
 
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error("heatmap", e) from e
 
 
 @app.post("/heatmap")
@@ -583,10 +657,10 @@ def create_heatmap(payload: HeatmapPayload):
         return {"message": "Heatmap processed", **result}
 
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error("heatmap create", e) from e
 
 
 # =========================
@@ -597,8 +671,10 @@ def create_heatmap(payload: HeatmapPayload):
 def read_events(
     from_date: Optional[datetime] = Query(default=None, alias="from"),
     to_date: Optional[datetime] = Query(default=None, alias="to"),
-    camera_id: Optional[str] = None,
+    camera_id: Optional[str] = Query(default=None, min_length=1),
 ):
+
+    _validate_time_range(from_date, to_date)
 
     try:
         return get_events(
@@ -608,7 +684,7 @@ def read_events(
         )
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error("events", e) from e
 
 
 # =========================
@@ -616,7 +692,13 @@ def read_events(
 # =========================
 
 @app.websocket("/ws/live")
-async def websocket_live(websocket: WebSocket):
+async def websocket_live(
+    websocket: WebSocket,
+    camera_id: Optional[str] = None,
+):
+
+    if camera_id is not None and not camera_id.strip():
+        camera_id = None
 
     await manager.connect(websocket)
 
@@ -630,7 +712,9 @@ async def websocket_live(websocket: WebSocket):
             "in_room": stats["in_room"],
         })
 
-        await websocket.send_json(build_forecast_payload(hours=3))
+        await websocket.send_json(
+            build_forecast_payload(hours=3, camera_id=camera_id)
+        )
 
         while True:
             raw_msg = await websocket.receive_text()
@@ -642,13 +726,29 @@ async def websocket_live(websocket: WebSocket):
 
             if isinstance(msg, dict) and msg.get("type") == "get_forecast":
                 hours = msg.get("hours", 3)
+                requested_camera = msg.get("camera_id", camera_id)
+                if (
+                    requested_camera is not None
+                    and (
+                        not isinstance(requested_camera, str)
+                        or not requested_camera.strip()
+                    )
+                ):
+                    requested_camera = camera_id
+
                 if type(hours) is int and 1 <= hours <= 24:
-                    await websocket.send_json(build_forecast_payload(hours=hours))
+                    await websocket.send_json(
+                        build_forecast_payload(
+                            hours=hours,
+                            camera_id=requested_camera,
+                        )
+                    )
 
     except WebSocketDisconnect:
         manager.disconnect(websocket)
 
     except Exception:
+        logger.exception("WebSocket /ws/live failed")
         manager.disconnect(websocket)
 
 

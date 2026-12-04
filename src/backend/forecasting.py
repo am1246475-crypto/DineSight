@@ -34,17 +34,32 @@ def _extract_count(record: Dict[str, Any]) -> Optional[float]:
     return max(0.0, float(val))
 
 
-def _mean_and_margin(values: Sequence[float], min_margin: float = 2.0) -> Tuple[float, float]:
+def _mean_and_margin(
+    values: Sequence[float],
+    min_margin: float = 1.0,
+) -> Tuple[float, float]:
+    """Return the sample mean and a 95% prediction interval margin.
+
+    The margin is derived from the observed spread of the matching
+    historical bucket (sample standard deviation, n-1). ``min_margin``
+    only prevents a zero-width band for a single observation or a
+    perfectly constant bucket; it is not used as the forecast value.
+    """
     n = len(values)
     if n == 0:
-        return 0.0, min_margin
+        return 0.0, 0.0
+
     mean = sum(values) / n
     if n == 1:
-        margin = max(min_margin, round(mean * 0.25, 2))
-        return mean, margin
-    variance = sum((v - mean) ** 2 for v in values) / n
+        # One observation: use a conservative relative band, because
+        # there is no observed spread to estimate.
+        return mean, max(min_margin, round(mean * 0.25, 2))
+
+    variance = sum((v - mean) ** 2 for v in values) / (n - 1)
     std = math.sqrt(variance)
-    margin = max(min_margin, std)
+
+    # 95% prediction interval for a new hourly observation.
+    margin = max(min_margin, 1.96 * std * math.sqrt(1.0 + 1.0 / n))
     return mean, margin
 
 
@@ -124,6 +139,9 @@ def evaluate_mae(
     is_synthetic: bool = False,
 ) -> Dict[str, Any]:
     """Evaluate baseline forecaster MAE on a chronological held-out test split."""
+    if not (0.0 < test_ratio < 1.0):
+        raise ValueError("test_ratio must be between 0 and 1")
+
     parsed: List[Tuple[datetime, Dict[str, Any], float]] = []
     for rec in records:
         count = _extract_count(rec)

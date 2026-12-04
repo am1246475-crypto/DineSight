@@ -126,9 +126,15 @@ class DineSightKafkaConsumer:
     def process_message(
         self,
         msg_value: bytes,
+        kafka_identity: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Deserialize a Kafka message and save it to PostgreSQL.
+
+        ``kafka_identity`` carries the broker coordinates
+        ``{"topic", "partition", "offset"}``. It is persisted in the
+        same transaction as the event so that redelivered messages are
+        deduplicated across consumer restarts.
 
         Returns:
             saved / duplicate / ignored / error
@@ -165,10 +171,14 @@ class DineSightKafkaConsumer:
 
             self.metrics["consumed"] += 1
 
-            # Save event to PostgreSQL
+            # Save event to PostgreSQL. The Kafka identity is persisted
+            # in the same transaction so a redelivery is a no-op.
             from db import save_event
 
-            result = save_event(event_data)
+            result = save_event(
+                event_data,
+                kafka_identity=kafka_identity,
+            )
 
             if not isinstance(result, dict):
                 raise RuntimeError(
@@ -262,8 +272,34 @@ class DineSightKafkaConsumer:
                 "error": str(msg.error()),
             }
 
+        # Broker coordinates are the idempotency key. Without them a
+        # redelivery after a restart would create duplicate rows.
+        kafka_identity = {
+            "topic": msg.topic(),
+            "partition": msg.partition(),
+            "offset": msg.offset(),
+        }
+
+        if (
+            not kafka_identity["topic"]
+            or kafka_identity["partition"] is None
+            or kafka_identity["offset"] is None
+        ):
+            logger.error(
+                "Kafka message is missing topic/partition/offset. "
+                "Kafka offset NOT committed."
+            )
+            self.metrics["errors"] += 1
+            return {
+                "status": "error",
+                "error": "Kafka message is missing identity metadata",
+            }
+
         # Process message before committing its offset
-        result = self.process_message(msg.value())
+        result = self.process_message(
+            msg.value(),
+            kafka_identity=kafka_identity,
+        )
 
         status = result.get("status")
 

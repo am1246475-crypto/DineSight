@@ -145,7 +145,7 @@ def test_forecast_occupancy_hours(monkeypatch, hours):
         {"timestamp": _iso(base + timedelta(hours=h)), "customer_count": 10 + (h % 5)}
         for h in range(48)
     ]
-    monkeypatch.setattr(backend_app, "get_room_counts", lambda: sample_counts)
+    monkeypatch.setattr(backend_app, "get_room_counts", lambda **kwargs: sample_counts)
 
     res = client.get(f"/forecast/occupancy?hours={hours}")
     assert res.status_code == 200
@@ -166,6 +166,13 @@ def test_forecast_mae_evaluation():
     assert metrics["mae"] is not None
     assert metrics["is_synthetic"] is True
     assert "synthetic" in metrics["note"].lower()
+
+
+def test_forecast_mae_rejects_invalid_test_ratio():
+    with pytest.raises(ValueError):
+        evaluate_mae([], test_ratio=0.0)
+    with pytest.raises(ValueError):
+        evaluate_mae([], test_ratio=1.0)
 
 
 # ------------------------------------------------------------------
@@ -226,7 +233,7 @@ def test_websocket_forecast_messages(monkeypatch):
     monkeypatch.setattr(
         backend_app,
         "get_room_counts",
-        lambda: [{"timestamp": _iso(datetime.now(timezone.utc)), "customer_count": 8}],
+        lambda **kwargs: [{"timestamp": _iso(datetime.now(timezone.utc)), "customer_count": 8}],
     )
 
     with client.websocket_connect("/ws/live") as ws1, client.websocket_connect("/ws/live") as ws2:

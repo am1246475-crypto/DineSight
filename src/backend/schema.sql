@@ -69,7 +69,8 @@ CREATE TABLE IF NOT EXISTS table_sessions (
     table_id TEXT NOT NULL REFERENCES restaurant_tables(id),
     started_at TIMESTAMPTZ NOT NULL,
     ended_at TIMESTAMPTZ,
-    max_people INT DEFAULT 0
+    max_people INT DEFAULT 0,
+    session_duration_s INT
 );
 
 -- 9. Room counts
@@ -77,8 +78,33 @@ CREATE TABLE IF NOT EXISTS room_counts (
     id BIGSERIAL PRIMARY KEY,
     camera_id TEXT NOT NULL REFERENCES cameras(id),
     ts TIMESTAMPTZ NOT NULL,
-    people INT NOT NULL
+    people INT NOT NULL,
+    customer_count INT NOT NULL DEFAULT 0,
+    staff_count INT NOT NULL DEFAULT 0
 );
+
+-- 10. Processed Kafka messages (idempotency)
+CREATE TABLE IF NOT EXISTS processed_kafka_messages (
+    topic TEXT NOT NULL,
+    partition_id INT NOT NULL,
+    message_offset BIGINT NOT NULL,
+    processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (topic, partition_id, message_offset)
+);
+
+-- 11. Heatmap snapshots
+CREATE TABLE IF NOT EXISTS heatmap_snapshots (
+    id BIGSERIAL PRIMARY KEY,
+    camera_id TEXT NOT NULL REFERENCES cameras(id),
+    window_start TIMESTAMPTZ NOT NULL,
+    grid_w INT NOT NULL,
+    grid_h INT NOT NULL,
+    cells JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_heatmap_snapshots_camera_window
+ON heatmap_snapshots(camera_id, window_start);
 
 -- 10. Additional indexes
 CREATE INDEX IF NOT EXISTS idx_room_counts_ts

@@ -22,22 +22,57 @@ _db_lock = threading.Lock()
 _conn = None
 
 
+def _connect():
+    """
+    Open the shared connection in autocommit mode.
+
+    psycopg3 defaults to autocommit=False, which means any statement
+    (including the SELECT 1 health check below) implicitly opens a
+    transaction. A following ``conn.transaction()`` would then only
+    create a SAVEPOINT and never COMMIT the outer transaction, so every
+    write after the first one stayed invisible until process exit.
+
+    With autocommit=True, ``conn.transaction()`` is the outermost
+    transaction: it issues BEGIN ... COMMIT, while a failed block is
+    rolled back by psycopg. Health-check queries no longer open a
+    transaction, so the transaction context is always explicit.
+    """
+    return psycopg.connect(DATABASE_URL, autocommit=True)
+
+
+def close_connection():
+    """Close the shared connection (used on shutdown and by tests)."""
+    global _conn
+
+    with _db_lock:
+        conn = _conn
+        _conn = None
+
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 @contextmanager
 def get_connection():
     global _conn
 
     with _db_lock:
         if _conn is None or _conn.closed:
-            _conn = psycopg.connect(DATABASE_URL)
+            _conn = _connect()
         else:
             try:
+                # autocommit=True keeps this health check from leaving
+                # an implicit transaction open.
                 _conn.execute("SELECT 1")
             except Exception:
                 try:
                     _conn.close()
                 except Exception:
                     pass
-                _conn = psycopg.connect(DATABASE_URL)
+                _conn = _connect()
 
         with _conn.transaction():
             yield _conn
@@ -719,7 +754,7 @@ def get_table_sessions(from_date=None, to_date=None, table_id=None):
             ]
 
 
-def get_room_counts(from_date=None, to_date=None):
+def get_room_counts(from_date=None, to_date=None, camera_id=None):
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -734,13 +769,16 @@ def get_room_counts(from_date=None, to_date=None):
                 FROM room_counts
                 WHERE (%s::timestamptz IS NULL OR ts >= %s)
                   AND (%s::timestamptz IS NULL OR ts <= %s)
-                ORDER BY ts DESC
+                  AND (%s::text IS NULL OR camera_id = %s)
+                ORDER BY ts DESC, id DESC
                 """,
                 (
                     from_date,
                     from_date,
                     to_date,
                     to_date,
+                    camera_id,
+                    camera_id,
                 ),
             )
 
