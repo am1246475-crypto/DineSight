@@ -11,12 +11,19 @@ A track is marked staff when EITHER of these becomes true:
 
   * it spends at least `zone_dwell_s` seconds inside the staff-only zone
     (and at least `zone_min_visits` separate confirmed visits), OR
+  * its deep-ReID feature matches a feature captured from zone-confirmed staff
+    (this is what keeps a returning waiter "staff" across a new track id), OR
   * its torso matches the calibrated uniform colour strongly and consistently, OR
-  * its torso matches a uniform learned from zone-confirmed staff.
+  * its torso matches a uniform learned from zone-confirmed staff AND that
+    appearance is more like the staff gallery than the customer gallery.
 
 Once a track is staff it is latched: walking out of the zone does NOT remove the
 label. The label is remembered even when the tracker loses the person for a
 while. This is what makes a waiter who serves the dining room stay "staff".
+
+The sticky label has one safety valve: if the same track id suddenly shows a
+completely different ReID feature for `identity_release_s` seconds (a tracker id
+swap), the label is released so a customer cannot inherit a waiter's identity.
 
 Why the previous version failed:
   * it used zone_ratio = zone_time / LIFETIME. A waiter who leaves the kitchen
@@ -26,10 +33,21 @@ Why the previous version failed:
   * state was deleted after 60 s and keyed only by track_id, so a new id after
     an occlusion lost the classification.
   * black/white/grey uniforms cannot be expressed as an HSV hue range at all.
+  * the colour rule ignored the customer zone, so queueing customers wearing the
+    right colour were marked staff.
+  * the learned gallery was one-sided: learning a black uniform made every
+    black-clad customer staff (their torso histogram is identical). It now also
+    learns customer appearances and requires a positive margin.
+  * a tracker id swap silently transferred the sticky label to another person.
 
-Black, white and grey uniforms are handled by the learned gallery: whoever is
-confirmed in the staff-only zone seeds a torso appearance model, and other
-people with the same uniform are recognised outside the zone.
+Black, white and grey uniforms are handled by (a) the zone, (b) the tracker's
+deep-ReID feature when available, and (c) the learned gallery for chromatic
+uniforms. Achromatic colour transfer is off by default (`--staff-learn-achromatic`)
+because a black/white/grey histogram is identical for every person wearing that
+colour; enable it only when a customer zone supplies negative evidence.
+When staff and customers genuinely dress identically the appearance evidence is
+ambiguous; the classifier then abstains and relies on the staff zone instead of
+guessing.
 
 Tools:
     python staff.py --draw-zone hall.jpg      # click polygon points -> prints --staff-zone value
@@ -45,9 +63,11 @@ Configuration advice:
 
 Limits (be honest in the defense):
   * This is appearance/behaviour evidence, not a trained uniform classifier.
-  * If customers routinely wear exactly the same plain colour as staff (e.g. all
-    black), learned matching can still produce false positives. Tune
-    `--staff-learn-similarity` upward or disable learning.
+  * If customers routinely wear exactly the same plain uniform, colour evidence
+    is ambiguous and the classifier abstains (`learn_margin`); configure a
+    customer zone and rely on the staff zone for those people.
+  * Deep-ReID transfer needs `--with-reid` on the pipeline and a dataset/scene
+    where the tracker's embeddings separate people.
 """
 from __future__ import annotations
 
@@ -199,6 +219,24 @@ def _hist_concentration(hist: np.ndarray | None) -> float:
     return float(np.sort(hist)[-k:].sum())
 
 
+def _hist_saturation(hist: np.ndarray | None, bins: tuple[int, int, int] = (12, 8, 8)) -> float:
+    """Mean saturation (0-255) of a normalized HSV histogram.
+
+    Black, white and grey uniforms have almost no saturation. Their colour
+    histogram is therefore not discriminative between staff and customers, so
+    learned colour transfer is disabled for them by default.
+    """
+    if hist is None or hist.size == 0:
+        return 0.0
+    grid = hist.reshape(bins)
+    sat = grid.sum(axis=(0, 2))
+    total = float(sat.sum())
+    if total <= 0:
+        return 0.0
+    centers = (np.arange(bins[1], dtype=np.float32) + 0.5) * (256.0 / bins[1])
+    return float((sat * centers).sum() / total)
+
+
 def _normalized(vec: np.ndarray, fallback: np.ndarray | None = None) -> np.ndarray:
     norm = float(np.linalg.norm(vec))
     if norm <= 0:
@@ -216,18 +254,25 @@ class _State:
     zone_streak_s: float = 0.0
     visit_pending: bool = False
     in_zone: bool = False
-    color_sum: float = 0.0
-    color_hits: int = 0
-    color_n: int = 0
     last_sample_t: float | None = None
     hist: np.ndarray | None = None
     concentration: float = 0.0
-    learn_n: int = 0
-    learn_hits: int = 0
+    saturation: float = 0.0
+    last_similarity: float = 0.0
+    last_color_hit: bool = False
+    color_samples: list = field(default_factory=list)   # (t, blob fraction)
+    learn_samples: list = field(default_factory=list)   # (t, similarity)
     last_evidence_t: float | None = None
     is_staff: bool = False
     staff_source: str | None = None
     released: bool = False
+
+    # Identity continuity / guard.
+    feature: np.ndarray | None = None
+    current_feature: np.ndarray | None = None
+    feature_type: str | None = None
+    latch_feature: np.ndarray | None = None
+    identity_diverged_s: float = 0.0
 
 
 @dataclass
@@ -263,6 +308,14 @@ class StaffClassifier:
     sample_every_s: float = 0.2
     """Appearance/colour sampling interval (seconds of video/stream time)."""
 
+    evidence_window_s: float = 6.0
+    """Colour/learned ratios are computed over this recent window, not lifetime.
+
+    A lifetime ratio is the bug the first rewrite fixed for the zone: once a
+    track collects enough matches it can never fall below the threshold again,
+    even after the person's appearance changes (or the tracker swaps the id).
+    """
+
     learn_uniform: bool = True
     """Learn torso appearance from zone-confirmed staff and match new tracks."""
 
@@ -277,6 +330,48 @@ class StaffClassifier:
 
     learn_concentration: float = 0.30
     """Reject very patterned torsos from learned matching."""
+
+    learn_achromatic: bool = False
+    """Allow learned colour transfer for black/white/grey uniforms.
+
+    Off by default: an achromatic torso histogram is nearly identical for every
+    person wearing that colour, so transfer would label customers as staff.
+    Those uniforms are handled by the staff zone, sticky state and deep-ReID
+    identity instead. Turn on only with a reliable customer zone.
+    """
+
+    learn_min_saturation: float = 60.0
+    """Mean torso saturation above which a learned colour is considered chromatic."""
+
+    learn_margin: float = 0.04
+    """Staff appearance must beat the best customer appearance by this margin."""
+
+    learn_negatives: bool = True
+    """Learn customer torsos from the customer zone to veto ambiguous matches."""
+
+    negative_min_s: float = 1.0
+    """Seconds a customer-zone track is observed before it becomes a negative."""
+
+    max_negative_gallery: int = 64
+
+    # ---- identity continuity (deep-ReID feature supplied by CV-2)
+    use_identity: bool = True
+    """Match the tracker's deep-ReID feature against zone-confirmed staff."""
+
+    identity_similarity: float = 0.72
+    """Cosine similarity required to inherit a staff identity."""
+
+    identity_margin: float = 0.04
+    """Identity must beat the closest customer feature by this margin."""
+
+    identity_guard: bool = True
+    """Release a sticky label when the track's identity visibly changes."""
+
+    identity_release_similarity: float = 0.35
+    """Similarity below which a track is considered a different person."""
+
+    identity_release_s: float = 2.0
+    """How long the appearance must diverge before the label is released."""
 
     max_gap_s: float = 5.0
     """A larger time jump is not accumulated (frame-skip / slow inference / lost frames)."""
@@ -298,6 +393,10 @@ class StaffClassifier:
 
     _states: dict = field(default_factory=dict, repr=False)
     _gallery: list = field(default_factory=list, repr=False)
+    _staff_features: list = field(default_factory=list, repr=False)
+    _negative_gallery: list = field(default_factory=list, repr=False)
+    _negative_features: list = field(default_factory=list, repr=False)
+    _negative_owners: dict = field(default_factory=dict, repr=False)
 
     # ------------------------------------------------------------- gallery
     def _gallery_similarity(self, hist: np.ndarray | None) -> float:
@@ -314,6 +413,83 @@ class StaffClassifier:
         self._gallery.append(hist.astype(np.float32).copy())
         if len(self._gallery) > self.max_gallery:
             self._gallery.pop(0)
+
+    # ---------------------------------------------------- identity gallery
+    def _feature_similarity(self, feature: np.ndarray | None) -> float:
+        if feature is None or not self._staff_features:
+            return 0.0
+        f = _normalized(np.asarray(feature, dtype=np.float32))
+        return max(float(np.dot(f, g)) for g in self._staff_features)
+
+    def _add_staff_feature(self, feature: np.ndarray | None) -> None:
+        if feature is None:
+            return
+        f = _normalized(np.asarray(feature, dtype=np.float32))
+        if f.size == 0:
+            return
+        if self._staff_features and self._feature_similarity(f) >= 0.997:
+            return
+        self._staff_features.append(f)
+        if len(self._staff_features) > self.max_gallery:
+            self._staff_features.pop(0)
+
+    # ---------------------------------------------------- negative gallery
+    def _negative_similarity(self, hist: np.ndarray | None) -> float:
+        if hist is None or not self._negative_gallery:
+            return 0.0
+        return max(float(np.dot(hist, g)) for g in self._negative_gallery)
+
+    def _negative_feature_similarity(self, feature: np.ndarray | None) -> float:
+        if feature is None or not self._negative_features:
+            return 0.0
+        f = _normalized(np.asarray(feature, dtype=np.float32))
+        return max(float(np.dot(f, g)) for g in self._negative_features)
+
+    def _add_negative(self, hist: np.ndarray | None, track_id) -> None:
+        if hist is None or hist.size == 0:
+            return
+        h = _normalized(np.asarray(hist, dtype=np.float32))
+        if self._negative_gallery and self._negative_similarity(h) >= 0.995:
+            return
+        entry = h.copy()
+        self._negative_gallery.append(entry)
+        self._negative_owners.setdefault(track_id, {"hist": [], "feature": []})[
+            "hist"
+        ].append(entry)
+        if len(self._negative_gallery) > self.max_negative_gallery:
+            self._negative_gallery.pop(0)
+
+    def _add_negative_feature(self, feature: np.ndarray | None, track_id) -> None:
+        if feature is None:
+            return
+        f = _normalized(np.asarray(feature, dtype=np.float32))
+        if f.size == 0:
+            return
+        if self._negative_features and self._negative_feature_similarity(f) >= 0.995:
+            return
+        entry = f.copy()
+        self._negative_features.append(entry)
+        self._negative_owners.setdefault(track_id, {"hist": [], "feature": []})[
+            "feature"
+        ].append(entry)
+        if len(self._negative_features) > self.max_negative_gallery:
+            self._negative_features.pop(0)
+
+    def _drop_negatives(self, track_id) -> None:
+        """A track that becomes staff must not remain a customer negative."""
+        owned = self._negative_owners.pop(track_id, None)
+        if not owned:
+            return
+        hist_ids = {id(h) for h in owned["hist"]}
+        feat_ids = {id(f) for f in owned["feature"]}
+        if hist_ids:
+            self._negative_gallery = [
+                g for g in self._negative_gallery if id(g) not in hist_ids
+            ]
+        if feat_ids:
+            self._negative_features = [
+                g for g in self._negative_features if id(g) not in feat_ids
+            ]
 
     # -------------------------------------------------------------- update
     def update(self, tracks: list[dict], frame: np.ndarray, t: float) -> list[dict]:
@@ -333,6 +509,19 @@ class StaffClassifier:
             in_staff_zone = self.staff_zone is not None and point_in_polygon(foot, self.staff_zone)
             in_customer_zone = self.customer_zone is not None and point_in_polygon(foot, self.customer_zone)
             zone_evidence = in_staff_zone and not in_customer_zone
+
+            # Deep-ReID feature supplied by CV-2 (only when the real encoder ran).
+            raw_feature = tr.get("feature")
+            if tr.get("feature_type") == "reid" and raw_feature is not None:
+                cand = np.asarray(raw_feature, dtype=np.float32).reshape(-1)
+                if cand.size and np.all(np.isfinite(cand)):
+                    st.feature = _normalized(cand)
+                    st.feature_type = "reid"
+            raw_current = tr.get("feature_raw")
+            if tr.get("feature_type") == "reid" and raw_current is not None:
+                cand = np.asarray(raw_current, dtype=np.float32).reshape(-1)
+                if cand.size and np.all(np.isfinite(cand)):
+                    st.current_feature = _normalized(cand)
 
             # --- zone dwell / visits (not a lifetime ratio!)
             if zone_evidence:
@@ -364,28 +553,73 @@ class StaffClassifier:
                         0.8 * st.hist + 0.2 * hist, fallback=hist
                     )
                     st.concentration = _hist_concentration(st.hist)
+                    st.saturation = _hist_saturation(st.hist)
                     similarity = self._gallery_similarity(st.hist)
+                    st.last_similarity = similarity
                     if self._gallery:
-                        st.learn_n += 1
-                        if similarity >= self.learn_similarity:
-                            st.learn_hits += 1
+                        st.learn_samples.append((t, similarity))
 
                 if self.uniform is not None:
                     frac = uniform_fraction(frame, tr["bbox"], self.uniform)
                     if frac is not None:
-                        st.color_n += 1
-                        st.color_sum += frac
+                        st.color_samples.append((t, frac))
                         color_hit = frac >= self.uniform_frame_thresh
-                        if color_hit:
-                            st.color_hits += 1
+                        st.last_color_hit = color_hit
+
+                # Customer-zone tracks are the negative class: their appearance
+                # teaches the gallery what "customer" looks like. This is what
+                # stops a black uniform from matching every black-clad customer.
+                if (
+                    self.learn_negatives
+                    and self.customer_zone is not None
+                    and in_customer_zone
+                    and not st.is_staff
+                    and st.total_s >= self.negative_min_s
+                    and st.hist is not None
+                    and st.concentration >= self.learn_concentration
+                ):
+                    self._add_negative(st.hist, tid)
+                    if st.feature_type == "reid":
+                        self._add_negative_feature(st.feature, tid)
 
             if color_hit:
                 st.last_evidence_t = t
 
-            # --- scores
-            color_ratio = st.color_hits / st.color_n if st.color_n else 0.0
-            color_avg = st.color_sum / st.color_n if st.color_n else 0.0
-            learn_ratio = st.learn_hits / st.learn_n if st.learn_n else 0.0
+            # --- recent evidence window (never lifetime ratios)
+            cutoff = t - self.evidence_window_s
+            if st.color_samples and st.color_samples[0][0] < cutoff:
+                st.color_samples = [s for s in st.color_samples if s[0] >= cutoff]
+            if st.learn_samples and st.learn_samples[0][0] < cutoff:
+                st.learn_samples = [s for s in st.learn_samples if s[0] >= cutoff]
+
+            color_n = len(st.color_samples)
+            learn_n = len(st.learn_samples)
+            color_ratio = (
+                sum(1 for _, f in st.color_samples if f >= self.uniform_frame_thresh)
+                / color_n
+                if color_n else 0.0
+            )
+            color_avg = (
+                sum(f for _, f in st.color_samples) / color_n if color_n else 0.0
+            )
+            learn_ratio = (
+                sum(1 for _, s in st.learn_samples if s >= self.learn_similarity)
+                / learn_n
+                if learn_n else 0.0
+            )
+            similarity = st.last_similarity
+
+            id_similarity = (
+                self._feature_similarity(st.feature)
+                if st.feature_type == "reid"
+                else 0.0
+            )
+            id_negative_similarity = (
+                self._negative_feature_similarity(st.feature)
+                if st.feature_type == "reid"
+                else 0.0
+            )
+            negative_similarity = self._negative_similarity(st.hist)
 
             by_zone = (
                 self.staff_zone is not None
@@ -394,24 +628,42 @@ class StaffClassifier:
             )
             by_color = (
                 self.uniform is not None
-                and st.color_n >= self.uniform_min_samples
+                and not in_customer_zone
+                and st.last_color_hit
+                and color_n >= self.uniform_min_samples
                 and color_ratio >= self.uniform_ratio
                 and color_avg >= self.uniform_avg_thresh
+            )
+            by_identity = (
+                self.use_identity
+                and st.feature_type == "reid"
+                and bool(self._staff_features)
+                and not in_customer_zone
+                and id_similarity >= self.identity_similarity
+                and (id_similarity - id_negative_similarity) >= self.identity_margin
             )
             by_learn = (
                 self.learn_uniform
                 and bool(self._gallery)
                 and not in_customer_zone
-                and st.learn_n >= self.learn_min_samples
+                and learn_n >= self.learn_min_samples
                 and learn_ratio >= self.learn_ratio
                 and st.concentration >= self.learn_concentration
+                and (self.learn_achromatic or st.saturation >= self.learn_min_saturation)
+                and similarity >= self.learn_similarity
+                and (similarity - negative_similarity) >= self.learn_margin
             )
 
-            # In sticky mode the cumulative evidence is enough. In opt-out mode
-            # the person must currently be inside the zone, otherwise a released
-            # track would re-latch on the very next frame. A released track also
-            # ignores the learned gallery until it enters the zone again.
-            zone_lock = by_zone if self.sticky else (by_zone and zone_evidence)
+            # In sticky mode the cumulative evidence is enough, EXCEPT after an
+            # explicit release (identity swap): then the person must show
+            # current zone evidence again, otherwise the old zone seconds would
+            # re-latch the new person immediately.
+            zone_lock = (
+                by_zone
+                if (self.sticky and not st.released)
+                else (by_zone and zone_evidence)
+            )
+            identity_lock = by_identity and (self.sticky or not st.released)
             learn_lock = by_learn and (self.sticky or not st.released)
 
             # --- decision
@@ -420,6 +672,8 @@ class StaffClassifier:
                     source = None
                     if zone_lock:
                         source = "zone"
+                    elif identity_lock:
+                        source = "identity"
                     elif by_color:
                         source = "uniform"
                     elif learn_lock:
@@ -428,22 +682,69 @@ class StaffClassifier:
                         st.is_staff = True
                         st.staff_source = source
                         st.released = False
-                        if source != "learned":
+                        st.identity_diverged_s = 0.0
+                        if st.feature_type == "reid" and st.feature is not None:
+                            st.latch_feature = st.feature.copy()
+                            self._add_staff_feature(st.feature)
+                        else:
+                            st.latch_feature = None
+                        # Only colour/zone confirmations carry uniform colour
+                        # evidence. An identity match may look different under
+                        # new lighting and must not pollute the colour gallery.
+                        if source in ("zone", "uniform"):
                             self._add_to_gallery(st.hist)
+                        self._drop_negatives(tid)
                         if self.debug:
                             print(
                                 f"[staff] track {tid}: STAFF via {source} "
                                 f"(zone_s={st.zone_s:.1f}, zone_visits={st.zone_visits}, "
-                                f"colour={color_ratio:.2f}, similarity={similarity:.2f})"
+                                f"colour={color_ratio:.2f}, similarity={similarity:.2f}, "
+                                f"id={id_similarity:.2f}, neg={negative_similarity:.2f}, "
+                                f"sat={st.saturation:.0f})"
                             )
                 elif not self.sticky:
                     last_ev = st.last_evidence_t if st.last_evidence_t is not None else t
                     if t - last_ev > self.release_after_s:
                         st.is_staff = False
                         st.staff_source = None
+                        st.latch_feature = None
                         st.released = True
                         if self.debug:
                             print(f"[staff] track {tid}: released (no evidence for {self.release_after_s:.1f}s)")
+
+            # --- identity guard: a tracker id swap must not hand a customer the
+            # previous person's sticky staff label.
+            if (
+                st.is_staff
+                and self.sticky
+                and self.identity_guard
+                and st.latch_feature is not None
+                and (st.current_feature is not None or st.feature is not None)
+                and st.feature_type == "reid"
+            ):
+                guard_feature = (
+                    st.current_feature
+                    if st.current_feature is not None
+                    else st.feature
+                )
+                keep_similarity = float(
+                    np.dot(_normalized(guard_feature), st.latch_feature)
+                )
+                if keep_similarity < self.identity_release_similarity:
+                    st.identity_diverged_s += dt
+                else:
+                    st.identity_diverged_s = 0.0
+                if st.identity_diverged_s >= self.identity_release_s:
+                    st.is_staff = False
+                    st.staff_source = None
+                    st.latch_feature = None
+                    st.identity_diverged_s = 0.0
+                    st.released = True
+                    if self.debug:
+                        print(
+                            f"[staff] track {tid}: released "
+                            f"(identity changed, keep_sim={keep_similarity:.2f})"
+                        )
 
             new = dict(tr)
             new["is_staff"] = st.is_staff
@@ -451,6 +752,8 @@ class StaffClassifier:
             new["staff_zone_s"] = round(st.zone_s, 2)
             new["staff_color_ratio"] = round(color_ratio, 3)
             new["staff_similarity"] = round(similarity, 3)
+            new["staff_negative_similarity"] = round(negative_similarity, 3)
+            new["staff_identity_similarity"] = round(id_similarity, 3)
             out.append(new)
 
         # Keep locked staff states much longer: the tracker may lose the person
@@ -591,7 +894,11 @@ def selftest() -> int:
 
     uni = UniformColor.parse("170,10,120,80")  # red, wraps around 0
     clf = StaffClassifier(
-        staff_zone=zone, customer_zone=counter, uniform=uni, min_seconds=2.0
+        staff_zone=zone,
+        customer_zone=counter,
+        uniform=uni,
+        min_seconds=2.0,
+        learn_achromatic=True,  # exercised below; off by default for safety
     )
     gray, red = (120, 120, 120), (0, 0, 200)  # BGR
     black = (10, 10, 10)
@@ -637,6 +944,29 @@ def selftest() -> int:
     assert out[3] is True, "red uniform outside the zone must be staff"
     assert out[4] is False, "brief zone crossing must not be staff"
     assert out[5] is True, "learned black uniform must transfer to a new track"
+
+    # Safety default: achromatic colour transfer is off, so another black-clad
+    # person outside the zone must not inherit the staff label by colour.
+    safe = StaffClassifier(staff_zone=zone, min_seconds=2.0)
+    safe_out = {}
+    for i in range(100):
+        frame = np.zeros((H, W, 3), np.uint8)
+        persons = {
+            1: (staff_in_zone if i < 40 else staff_outside, black),
+            2: ([260, 150, 310, 300], black),
+        }
+        for tid, (b, col) in persons.items():
+            frame[b[1]:b[3], b[0]:b[2]] = col
+        tracks = [
+            {"track_id": tid, "bbox": b, "conf": 0.9}
+            for tid, (b, _) in persons.items()
+        ]
+        safe_out = {
+            r["track_id"]: r["is_staff"]
+            for r in safe.update(tracks, frame, i / fps)
+        }
+    assert safe_out[1] is True
+    assert safe_out[2] is False, "achromatic colour transfer must be off by default"
     print("selftest OK")
     return 0
 

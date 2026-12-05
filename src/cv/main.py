@@ -529,6 +529,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--staff-sticky", action=argparse.BooleanOptionalAction, default=True, help="keep the staff label after leaving the zone (default: on)")
     p.add_argument("--staff-learn", action=argparse.BooleanOptionalAction, default=True, help="learn the uniform appearance from zone-confirmed staff (default: on)")
     p.add_argument("--staff-learn-similarity", type=float, default=0.85, help="appearance similarity needed to inherit a learned staff uniform (0-1)")
+    p.add_argument("--staff-learn-margin", type=float, default=0.04, help="learned staff appearance must beat the closest customer appearance by this margin")
+    p.add_argument("--staff-learn-achromatic", action=argparse.BooleanOptionalAction, default=False, help="allow learned colour transfer for black/white/grey uniforms (default: off; needs a customer zone)")
+    p.add_argument("--staff-evidence-window", type=float, default=6.0, help="seconds of recent evidence used for colour/learned ratios (never lifetime)")
+    p.add_argument("--staff-identity-similarity", type=float, default=0.72, help="deep-ReID similarity needed to inherit a staff identity (0-1)")
+    p.add_argument("--staff-identity-guard", action=argparse.BooleanOptionalAction, default=True, help="release a sticky label when the track's identity visibly changes (default: on)")
     p.add_argument("--staff-color-ratio", type=float, default=0.6, help="fraction of samples that must match --uniform")
     p.add_argument("--staff-debug", action="store_true", help="print why a track was classified as staff")
     p.add_argument("--frame-skip", type=int, default=1, help="process every Nth frame (1 = all)")
@@ -571,6 +576,7 @@ def main() -> None:
             monitor = TableMonitor(
                 tables, camera_id="wide", anchor="center",
                 occupy_after_s=args.occupy_after, free_after_s=args.free_after, gap_tolerance_s=args.gap_tolerance,
+                sticky_staff=args.staff_sticky,
             )
             print(f"[init] mode=all  tables loaded: {sorted(tables.keys())}")
         else:
@@ -580,6 +586,7 @@ def main() -> None:
         room = RoomCounter(
             polygon, camera_id="wide", anchor="center",
             window_s=args.count_window, interval_s=args.count_interval,
+            sticky_staff=args.staff_sticky,
         )
         print(f"[init] mode=all  counter=active  room={len(polygon)}pts  tables={'active' if monitor else 'none'}")
     elif args.mode == "tables":
@@ -593,6 +600,7 @@ def main() -> None:
         monitor = TableMonitor(
             tables, camera_id=args.camera_id, anchor=args.anchor,
             occupy_after_s=args.occupy_after, free_after_s=args.free_after, gap_tolerance_s=args.gap_tolerance,
+            sticky_staff=args.staff_sticky,
         )
         print(f"[init] mode=tables  tables={sorted(tables)}")
     elif args.mode == "room":
@@ -600,6 +608,7 @@ def main() -> None:
         room = RoomCounter(
             polygon, camera_id=args.camera_id, anchor=args.anchor,
             window_s=args.count_window, interval_s=args.count_interval,
+            sticky_staff=args.staff_sticky,
         )
         print(f"[init] mode=room  polygon={len(polygon)} points  window={args.count_window}s  every={args.count_interval}s")
     else:
@@ -624,6 +633,11 @@ def main() -> None:
             uniform_ratio=args.staff_color_ratio,
             learn_uniform=args.staff_learn,
             learn_similarity=args.staff_learn_similarity,
+            learn_margin=args.staff_learn_margin,
+            learn_achromatic=args.staff_learn_achromatic,
+            evidence_window_s=args.staff_evidence_window,
+            identity_similarity=args.staff_identity_similarity,
+            identity_guard=args.staff_identity_guard,
             sticky=args.staff_sticky,
             debug=args.staff_debug,
         )

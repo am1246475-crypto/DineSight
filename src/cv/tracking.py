@@ -65,6 +65,11 @@ class Tracker:
         else:
             self.tracker = BotSort(config=config)
 
+        # What the last feature extraction actually produced. The encoder can
+        # fall back to the HSV histogram if the deep model fails, so downstream
+        # code must not assume every feature is a ReID embedding.
+        self._last_feature_type: str = "hsv"
+
         # Persistent session gallery for recovering IDs when people leave and re-enter
         self._frame_idx: int = 0
         self._id_remap: Dict[int, int] = {}
@@ -170,10 +175,12 @@ class Tracker:
                     embs_np = np.asarray(embs, dtype=np.float32)
                 norms = np.linalg.norm(embs_np, axis=1, keepdims=True)
                 embs_np = np.divide(embs_np, np.maximum(norms, 1e-6))
+                self._last_feature_type = "reid"
                 return [embs_np[i] for i in range(len(items))]
             except Exception:
                 pass
 
+        self._last_feature_type = "hsv"
         return [self._extract_hsv_feature(frame, it[1]) for it in items]
 
     @staticmethod
@@ -320,6 +327,18 @@ class Tracker:
                         "track_id": final_id,
                         "bbox": bbox,
                         "conf": conf,
+                        # Appearance feature for downstream staff identity
+                        # continuity. "reid" means a deep embedding; "hsv"
+                        # means the colour-histogram fallback.
+                        "feature": (
+                            self._active_gallery[final_id]["feat"]
+                            if final_id in self._active_gallery
+                            else feat
+                        ),
+                        # Current-frame feature (not the EMA): the staff identity
+                        # guard uses this to notice a track-id swap quickly.
+                        "feature_raw": feat,
+                        "feature_type": getattr(self, "_last_feature_type", "hsv"),
                     }
                 )
 
