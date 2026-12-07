@@ -1,69 +1,61 @@
 """
 cv/main.py  --  CV pipeline for ONE camera:
-    source (file / RTSP / webcam) -> detect() -> Tracker.update() -> BehaviorTracker -> StaffClassifier -> analyzer -> events -> API
+source (file / RTSP / webcam) -> detect() -> Tracker.update() -> BehaviorTracker -> StaffClassifier -> analyzer -> events -> API
 
-    --mode counting  (default)  entrance camera: ZoneCounter  -> "enter" / "exit" events
-    --mode tables               wide camera:     TableMonitor -> "table_occupied" / "table_free" events
-    --mode room                 wide camera:     RoomCounter  -> "room_count" event every ~10 s (people in the hall)
-    --mode all                  all-in-one:      runs entry/exit, room count, and table occupancy simultaneously
+--mode counting  (default)  entrance camera: ZoneCounter  -> "enter" / "exit" events
+--mode tables               wide camera:     TableMonitor -> "table_occupied" / "table_free" events
+--mode room                 wide camera:     RoomCounter  -> "room_count" event every ~10 s (people in the hall)
+--mode all                  all-in-one:      runs entry/exit, room count, and table occupancy simultaneously
 
 Run it from inside the cv/ folder (it imports detection.py, tracking.py, counting.py, tables.py):
 
-    # test on a video file, no backend yet (events are printed and saved to events.jsonl)
-    python main.py --source test.mp4 --show --realtime
+# test on a video file, no backend yet (events are printed and saved to events.jsonl)
+python main.py --source test.mp4 --show --realtime
 
-    # set your own zones (normalized 0..1, quote the value because of the ';')
-    python main.py --source test.mp4 --show \
-        --outside "0,0;0.3,0;0.3,1;0,1" --door "0.3,0;0.7,0;0.7,1;0.3,1" --inside "0.7,0;1,0;1,1;0.7,1"
+# set your own zones (normalized 0..1, quote the value because of the ';')
+python main.py --source test.mp4 --show \
+--outside "0,0;0.3,0;0.3,1;0,1" --door "0.3,0;0.7,0;0.7,1;0.3,1" --inside "0.7,0;1,0;1,1;0.7,1"
 
-    # wide camera: table occupancy (tables.json = {"T1": [[x, y], ...], ...}, normalized 0..1)
-    python main.py --mode tables --source hall.mp4 --tables-file tables.json --show --realtime
-    python main.py --mode tables --source hall.mp4 --table "T1=0.4,0.4;0.6,0.4;0.6,0.7;0.4,0.7" --show
+# wide camera: table occupancy (tables.json = {"T1": [[x, y], ...], ...}, normalized 0..1)
+python main.py --mode tables --source hall.mp4 --tables-file tables.json --show --realtime
+python main.py --mode tables --source hall.mp4 --table "T1=0.4,0.4;0.6,0.4;0.6,0.7;0.4,0.7" --show
 
-    # wide camera: people in the room (hall polygon normalized 0..1, default = the whole frame)
-    python main.py --mode room --source hall.mp4 --show --realtime
-    python main.py --mode room --source hall.mp4 --room "0.05,0.1;0.95,0.1;0.95,0.95;0.05,0.95" --show
+# wide camera: people in the room (hall polygon normalized 0..1, default = the whole frame)
+python main.py --mode room --source hall.mp4 --show --realtime
+python main.py --mode room --source hall.mp4 --room "0.05,0.1;0.95,0.1;0.95,0.95;0.05,0.95" --show
 
-    # all-in-one: entrance count + room count + table occupancy on a single video
-    python main.py --mode all --source hall.mp4 --tables-file tables.json --show
+# all-in-one: entrance count + room count + table occupancy on a single video
+python main.py --mode all --source hall.mp4 --tables-file tables.json --show
 
-    # staff vs customers (draw an exclusive staff-only area + optional customer queue)
-    python main.py --mode room --source hall.mp4 --show --staff-debug \
-        --staff-zone "0.47,0.0;0.69,0.0;0.69,0.24;0.47,0.24" \
-        --customer-zone "0.47,0.24;0.72,0.24;0.72,0.38;0.47,0.38"
+# staff vs customers (draw an exclusive staff-only area + optional customer queue)
+python main.py --mode room --source hall.mp4 --show --staff-debug \
+--staff-zone "0.47,0.0;0.69,0.0;0.69,0.24;0.47,0.24" \
+--customer-zone "0.47,0.24;0.72,0.24;0.72,0.38;0.47,0.38"
 
-    # RTSP camera (or the local MediaMTX test stream), send events to the backend
-    python main.py --source rtsp://localhost:8554/entrance --camera-id entrance \
-                   --api-url http://localhost:8000/events --frame-skip 2
+# RTSP camera (or the local MediaMTX test stream), send events to the backend
+python main.py --source rtsp://localhost:8554/entrance --camera-id entrance \
+--api-url http://localhost:8000/events --frame-skip 2
 
 Keys: press 'q' in the preview window to stop (or Ctrl+C in the terminal).
 """
+
 from __future__ import annotations
+from datetime import datetime, timezone
 
 import argparse
 import json
 import os
 import queue
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
-
-from behavior import BehaviorTracker
-from counting import DEFAULT_DOOR, DEFAULT_INSIDE, DEFAULT_OUTSIDE, ZoneCounter, parse_polygon
-from detection import detect, load_model
-from room_count import DEFAULT_ROOM, RoomCounter, load_room_file
-from staff import StaffClassifier, UniformColor, annotate as annotate_staff, parse_polygon as parse_staff_polygon
-from tables import TableMonitor, load_tables_file, parse_table
-from tracking import Tracker
-from heatmap import HeatmapAggregator
-
-import sys
-from pathlib import Path
 
 # Ensure root and backend paths are in sys.path regardless of execution directory
 _ROOT_DIR = Path(__file__).resolve().parent.parent.parent
@@ -72,6 +64,52 @@ if str(_ROOT_DIR) not in sys.path:
 _BACKEND_DIR = _ROOT_DIR / "src" / "backend"
 if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
+
+
+try:
+    from .behavior import BehaviorTracker
+    from .counting import (
+        DEFAULT_DOOR,
+        DEFAULT_INSIDE,
+        DEFAULT_OUTSIDE,
+        ZoneCounter,
+        parse_polygon,
+    )
+    from .detection import detect, load_model
+    from .room_count import DEFAULT_ROOM, RoomCounter, load_room_file
+    from .staff import (
+        StaffClassifier,
+        UniformColor,
+        annotate as annotate_staff,
+        parse_polygon as parse_staff_polygon,
+    )
+    from .tables import TableMonitor, load_tables_file, parse_table
+    from .tracking import Tracker
+    from .heatmap import HeatmapAggregator
+    from .calibration import load_calibration
+
+except ImportError:
+    from behavior import BehaviorTracker
+    from counting import (
+        DEFAULT_DOOR,
+        DEFAULT_INSIDE,
+        DEFAULT_OUTSIDE,
+        ZoneCounter,
+        parse_polygon,
+    )
+    from detection import detect, load_model
+    from room_count import DEFAULT_ROOM, RoomCounter, load_room_file
+    from staff import (
+        StaffClassifier,
+        UniformColor,
+        annotate as annotate_staff,
+        parse_polygon as parse_staff_polygon,
+    )
+    from tables import TableMonitor, load_tables_file, parse_table
+    from tracking import Tracker
+    from heatmap import HeatmapAggregator
+    from calibration import load_calibration
+
 
 try:
     from src.backend.kafka.producer import DineSightKafkaProducer
@@ -91,7 +129,11 @@ def resize_frame(frame, target_width: int):
     if target_width <= 0 or w <= target_width:
         return frame
     scale = target_width / float(w)
-    return cv2.resize(frame, (target_width, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+    return cv2.resize(
+        frame,
+        (target_width, max(1, int(round(h * scale)))),
+        interpolation=cv2.INTER_AREA,
+    )
 
 
 # ====================================================================== frame source
@@ -100,14 +142,22 @@ class FrameSource:
 
     * Files   : every frame is returned, in order (optionally paced to the real fps).
     * Streams : a reader thread always keeps only the LATEST frame, so a slow model
-                never builds up delay, and the connection is reopened if it drops.
+      never builds up delay, and the connection is reopened if it drops.
     """
 
     STREAM_PREFIXES = ("rtsp://", "rtmp://", "http://", "https://")
 
-    def __init__(self, source: str, realtime: bool = False, loop: bool = False, reconnect_delay: float = 2.0):
+    def __init__(
+        self,
+        source: str,
+        realtime: bool = False,
+        loop: bool = False,
+        reconnect_delay: float = 2.0,
+    ):
         self.source: Any = int(source) if source.isdigit() else source
-        self.is_stream = isinstance(self.source, int) or str(source).lower().startswith(self.STREAM_PREFIXES)
+        self.is_stream = isinstance(self.source, int) or str(source).lower().startswith(
+            self.STREAM_PREFIXES
+        )
         self.realtime = realtime and not self.is_stream
         self.loop = loop and not self.is_stream
         self.reconnect_delay = reconnect_delay
@@ -184,9 +234,10 @@ class FrameSource:
         if not ok:
             return False, None
         if self.realtime:
+            now = time.time()
             if self._next_t is None:
-                self._next_t = time.time()
-            delay = self._next_t - time.time()
+                self._next_t = now
+            delay = self._next_t - now
             if delay > 0:
                 time.sleep(delay)
             self._next_t += 1.0 / self.fps
@@ -258,7 +309,9 @@ class EventSender:
             except queue.Empty:
                 pass
             self._q.put_nowait(event)
-            print("[sender] queue full: dropped the oldest event (it is still in the .jsonl file)")
+            print(
+                "[sender] queue full: dropped the oldest event (it is still in the .jsonl file)"
+            )
 
     def _post(self, event: Dict[str, Any]) -> bool:
         """True = done (sent or permanently rejected), False = retry."""
@@ -278,7 +331,9 @@ class EventSender:
         except urllib.error.HTTPError as e:
             if 400 <= e.code < 500:
                 self.rejected += 1
-                print(f"[sender] API rejected the event ({e.code}); dropped. Check the Event schema.")
+                print(
+                    f"[sender] API rejected the event ({e.code}); dropped. Check the Event schema."
+                )
                 return True
             print(f"[sender] API error {e.code}; will retry")
             return False
@@ -311,13 +366,23 @@ class EventSender:
 
 # ====================================================================== drawing
 def _color(track_id: int) -> Tuple[int, int, int]:
-    return (int((track_id * 37) % 255), int((track_id * 17 + 80) % 255), int((track_id * 97 + 40) % 255))
+    return (
+        int((track_id * 37) % 255),
+        int((track_id * 17 + 80) % 255),
+        int((track_id * 97 + 40) % 255),
+    )
 
 
-ZONE_COLORS = {"outside": (70, 70, 255), "door": (0, 215, 255), "inside": (70, 220, 70)}   # BGR
+ZONE_COLORS = {
+    "outside": (70, 70, 255),
+    "door": (0, 215, 255),
+    "inside": (70, 220, 70),
+}  # BGR
 
 
-def draw_overlay(frame, tracks: List[Dict[str, Any]], counter: ZoneCounter, fps: float) -> None:
+def draw_overlay(
+    frame, tracks: List[Dict[str, Any]], counter: ZoneCounter, fps: float
+) -> None:
     h, w = frame.shape[:2]
 
     layer = frame.copy()
@@ -330,7 +395,15 @@ def draw_overlay(frame, tracks: List[Dict[str, Any]], counter: ZoneCounter, fps:
     for name, pts in polys.items():
         cv2.polylines(frame, [pts], True, ZONE_COLORS[name], 2)
         x0, y0 = pts.min(axis=0)
-        cv2.putText(frame, name.upper(), (int(x0) + 6, int(y0) + 48), cv2.FONT_HERSHEY_SIMPLEX, 0.6, ZONE_COLORS[name], 2)
+        cv2.putText(
+            frame,
+            name.upper(),
+            (int(x0) + 6, int(y0) + 48),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            ZONE_COLORS[name],
+            2,
+        )
 
     for trk in tracks:
         x1, y1, x2, y2 = [int(round(v)) for v in trk["bbox"]]
@@ -340,7 +413,15 @@ def draw_overlay(frame, tracks: List[Dict[str, Any]], counter: ZoneCounter, fps:
         cv2.rectangle(frame, (x1, y1), (x2, y2), col, 2)
         label = f"ID {tid} [{zone}]"
         (tw, _th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
-        cv2.putText(frame, label, (max(0, min(x1, w - tw - 2)), max(44, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2)
+        cv2.putText(
+            frame,
+            label,
+            (max(0, min(x1, w - tw - 2)), max(44, y1 - 5)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            col,
+            2,
+        )
         ax_pt, ay_pt = counter._anchor_point(trk["bbox"])
         cv2.circle(frame, (int(ax_pt), int(ay_pt)), 4, (0, 0, 255), -1)
 
@@ -349,11 +430,16 @@ def draw_overlay(frame, tracks: List[Dict[str, Any]], counter: ZoneCounter, fps:
     cv2.putText(frame, text, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
 
 
-STATUS_COLORS = {"occupied": (60, 60, 255), "free": (70, 200, 70),
-                 "available": (70, 200, 70)}   # BGR: red / green
+STATUS_COLORS = {
+    "occupied": (60, 60, 255),
+    "free": (70, 200, 70),
+    "available": (70, 200, 70),
+}  # BGR: red / green
 
 
-def draw_tables_overlay(frame, tracks: List[Dict[str, Any]], monitor: TableMonitor, fps: float, ts: float) -> None:
+def draw_tables_overlay(
+    frame, tracks: List[Dict[str, Any]], monitor: TableMonitor, fps: float, ts: float
+) -> None:
     h, w = frame.shape[:2]
     status = monitor.status()
 
@@ -374,7 +460,15 @@ def draw_tables_overlay(frame, tracks: List[Dict[str, Any]], monitor: TableMonit
             label = f"{name} OCCUPIED {int(ts - st['since'])}s ({st['people']})"
         else:
             label = f"{name} FREE ({st['people']})"
-        cv2.putText(frame, label, (int(x0) + 4, max(44, int(y0) + 18)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 2)
+        cv2.putText(
+            frame,
+            label,
+            (int(x0) + 4, max(44, int(y0) + 18)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            col,
+            2,
+        )
 
     for trk in tracks:
         x1, y1, x2, y2 = [int(round(v)) for v in trk["bbox"]]
@@ -387,10 +481,12 @@ def draw_tables_overlay(frame, tracks: List[Dict[str, Any]], monitor: TableMonit
     cv2.putText(frame, text, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
 
 
-ROOM_COLOR = (255, 160, 40)   # BGR
+ROOM_COLOR = (255, 160, 40)  # BGR
 
 
-def draw_room_overlay(frame, tracks: List[Dict[str, Any]], room: RoomCounter, fps: float) -> None:
+def draw_room_overlay(
+    frame, tracks: List[Dict[str, Any]], room: RoomCounter, fps: float
+) -> None:
     h, w = frame.shape[:2]
     pts = np.array([(int(x * w), int(y * h)) for x, y in room.polygon], dtype=np.int32)
     layer = frame.copy()
@@ -424,7 +520,9 @@ def draw_all_overlay(
     h, w = frame.shape[:2]
 
     if room is not None:
-        pts = np.array([(int(x * w), int(y * h)) for x, y in room.polygon], dtype=np.int32)
+        pts = np.array(
+            [(int(x * w), int(y * h)) for x, y in room.polygon], dtype=np.int32
+        )
         layer = frame.copy()
         cv2.fillPoly(layer, [pts], ROOM_COLOR)
         cv2.addWeighted(layer, 0.10, frame, 0.90, 0, frame)
@@ -441,7 +539,15 @@ def draw_all_overlay(
         for name, pts in polys.items():
             cv2.polylines(frame, [pts], True, ZONE_COLORS[name], 2)
             x0, y0 = pts.min(axis=0)
-            cv2.putText(frame, name.upper(), (int(x0) + 4, max(44, int(y0) + 20)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, ZONE_COLORS[name], 1)
+            cv2.putText(
+                frame,
+                name.upper(),
+                (int(x0) + 4, max(44, int(y0) + 20)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                ZONE_COLORS[name],
+                1,
+            )
 
     if monitor is not None:
         status = monitor.status()
@@ -457,8 +563,20 @@ def draw_all_overlay(
             col = STATUS_COLORS[st["status"]]
             cv2.polylines(frame, [pts], True, col, 2)
             x0, y0 = pts.min(axis=0)
-            label = f"{name} ({st['people']})" if st["status"] == "occupied" else f"{name} FREE"
-            cv2.putText(frame, label, (int(x0) + 4, max(44, int(y0) + 16)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1)
+            label = (
+                f"{name} ({st['people']})"
+                if st["status"] == "occupied"
+                else f"{name} FREE"
+            )
+            cv2.putText(
+                frame,
+                label,
+                (int(x0) + 4, max(44, int(y0) + 16)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                col,
+                1,
+            )
 
     for trk in tracks:
         x1, y1, x2, y2 = [int(round(v)) for v in trk["bbox"]]
@@ -479,67 +597,306 @@ def draw_all_overlay(
     text = "   |   ".join(bar_items)
 
     cv2.rectangle(frame, (0, 0), (w, 30), (0, 0, 0), -1)
-    cv2.putText(frame, text, (8, 21), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    cv2.putText(
+        frame, text, (8, 21), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2
+    )
 
 
 # ====================================================================== main loop
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="CV pipeline for one camera: entry/exit counting or table occupancy")
-    p.add_argument("--source", required=True, help="video file, rtsp://... URL, or webcam index (0)")
-    p.add_argument("--mode", choices=["counting", "tables", "room", "all"], default="counting",
-                   help="counting = entrance camera, tables = wide camera (table occupancy), room = wide camera (people in the hall), all = all features together")
-    p.add_argument("--camera-id", default=None, help="camera_id written in every event (default: entrance, or wide in tables / room mode)")
-    p.add_argument("--outside", type=parse_polygon, default=DEFAULT_OUTSIDE, help="outside zone: 'x1,y1;x2,y2;x3,y3;...' normalized 0..1")
-    p.add_argument("--door", type=parse_polygon, default=DEFAULT_DOOR, help="door zone (the area people must pass through)")
-    p.add_argument("--inside", type=parse_polygon, default=DEFAULT_INSIDE, help="inside zone")
-    p.add_argument("--anchor", choices=["bottom", "center"], default=None, help="which point of the box is tested (default: bottom for counting, center for tables / room)")
-    p.add_argument("--tables-file", default=None, help="tables mode: JSON file {\"T1\": [[x, y], ...], ...} (normalized 0..1)")
-    p.add_argument("--table", type=parse_table, action="append", help="tables mode: one table 'T1=x1,y1;x2,y2;x3,y3' (repeat for more)")
-    p.add_argument("--occupy-after", type=float, default=5.0, help="tables mode: seconds someone must stay before a table is OCCUPIED")
-    p.add_argument("--free-after", type=float, default=20.0, help="tables mode: seconds a table must be empty before it is FREE")
-    p.add_argument("--gap-tolerance", type=float, default=2.0, help="tables mode: missed-detection gaps shorter than this (s) are ignored")
-    p.add_argument("--room", type=parse_polygon, default=None, help="room mode: hall polygon 'x1,y1;x2,y2;x3,y3;...' normalized 0..1 (default: the whole frame)")
-    p.add_argument("--room-file", default=None, help='room mode: JSON file [[x, y], ...] or {"room": [[x, y], ...]} (normalized 0..1)')
-    p.add_argument("--count-window", type=float, default=4.0, help="room mode: seconds of readings the median is taken over (3-5)")
-    p.add_argument("--count-interval", type=float, default=10.0, help="room mode: seconds between room_count events")
-    p.add_argument("--stable-frames", type=int, default=3, help="frames a track must stay in a zone before the zone change is accepted")
-    p.add_argument("--door-timeout", type=int, default=90, help="frames after which an unfinished door crossing is cancelled")
-    p.add_argument("--width", type=int, default=768, help="resize every frame to this width before processing (0 = no resize, never enlarges)")
+    p = argparse.ArgumentParser(
+        description="CV pipeline for one camera: entry/exit counting or table occupancy"
+    )
+    p.add_argument(
+        "--source",
+        required=True,
+        help="video file, rtsp://... URL, or webcam index (0)",
+    )
+    p.add_argument(
+        "--mode",
+        choices=["counting", "tables", "room", "all"],
+        default="counting",
+        help="counting = entrance camera, tables = wide camera (table occupancy), room = wide camera (people in the hall), all = all features together",
+    )
+
+    p.add_argument(
+        "--camera-id",
+        default=None,
+        help="camera_id written in every event (default: entrance, or wide in tables / room mode)",
+    )
+    p.add_argument(
+        "--heatmap-space",
+        choices=["image", "plan"],
+        default="image",
+        help="Heatmap coordinate space: image or restaurant floor plan",
+    )
+    p.add_argument(
+        "--plan-id",
+        default=None,
+        help="Floor plan identifier required for plan heatmap",
+    )
+    p.add_argument(
+        "--calibration",
+        default=None,
+        help="Path to camera calibration JSON required for plan heatmap",
+    )
+    p.add_argument(
+        "--outside",
+        type=parse_polygon,
+        default=DEFAULT_OUTSIDE,
+        help="outside zone: 'x1,y1;x2,y2;x3,y3;...' normalized 0..1",
+    )
+    p.add_argument(
+        "--door",
+        type=parse_polygon,
+        default=DEFAULT_DOOR,
+        help="door zone (the area people must pass through)",
+    )
+    p.add_argument(
+        "--inside", type=parse_polygon, default=DEFAULT_INSIDE, help="inside zone"
+    )
+    p.add_argument(
+        "--anchor",
+        choices=["bottom", "center"],
+        default=None,
+        help="which point of the box is tested (default: bottom for counting, center for tables / room)",
+    )
+    p.add_argument(
+        "--tables-file",
+        default=None,
+        help='tables mode: JSON file {"T1": [[x, y], ...], ...} (normalized 0..1)',
+    )
+    p.add_argument(
+        "--table",
+        type=parse_table,
+        action="append",
+        help="tables mode: one table 'T1=x1,y1;x2,y2;x3,y3' (repeat for more)",
+    )
+    p.add_argument(
+        "--occupy-after",
+        type=float,
+        default=5.0,
+        help="tables mode: seconds someone must stay before a table is OCCUPIED",
+    )
+    p.add_argument(
+        "--free-after",
+        type=float,
+        default=20.0,
+        help="tables mode: seconds a table must be empty before it is FREE",
+    )
+    p.add_argument(
+        "--gap-tolerance",
+        type=float,
+        default=2.0,
+        help="tables mode: missed-detection gaps shorter than this (s) are ignored",
+    )
+    p.add_argument(
+        "--room",
+        type=parse_polygon,
+        default=None,
+        help="room mode: hall polygon 'x1,y1;x2,y2;x3,y3;...' normalized 0..1 (default: the whole frame)",
+    )
+    p.add_argument(
+        "--room-file",
+        default=None,
+        help='room mode: JSON file [[x, y], ...] or {"room": [[x, y], ...]} (normalized 0..1)',
+    )
+    p.add_argument(
+        "--count-window",
+        type=float,
+        default=4.0,
+        help="room mode: seconds of readings the median is taken over (3-5)",
+    )
+    p.add_argument(
+        "--count-interval",
+        type=float,
+        default=10.0,
+        help="room mode: seconds between room_count events",
+    )
+    p.add_argument(
+        "--stable-frames",
+        type=int,
+        default=3,
+        help="frames a track must stay in a zone before the zone change is accepted",
+    )
+    p.add_argument(
+        "--door-timeout",
+        type=int,
+        default=90,
+        help="frames after which an unfinished door crossing is cancelled",
+    )
+    p.add_argument(
+        "--width",
+        type=int,
+        default=768,
+        help="resize every frame to this width before processing (0 = no resize, never enlarges)",
+    )
     p.add_argument("--weights", default="rtdetr-l.pt", help="detector weights")
     p.add_argument("--conf", type=float, default=0.4, help="detection confidence")
     p.add_argument("--imgsz", type=int, default=640, help="detector input size")
-    p.add_argument("--device", default=None, help="device for the tracker (auto if omitted)")
-    p.add_argument("--with-reid", action="store_true", help="enable appearance Re-ID in the tracker (slower)")
-    p.add_argument("--staff-zone", default=None, help="staff-only zone polygon: 'x1,y1;x2,y2;...' normalized 0..1 (behind the bar / kitchen door)")
-    p.add_argument("--customer-zone", default=None, help="customer queue polygon (overlaps staff zone, e.g. counter front); presence there never counts as staff evidence")
-    p.add_argument("--uniform", default=None, help="staff uniform HSV range: 'h_lo,h_hi,s_min,v_min'")
-    p.add_argument("--staff-min-seconds", type=float, default=2.0, help="seconds of observation before classifying staff")
-    p.add_argument("--staff-zone-dwell", type=float, default=3.0, help="seconds spent in the staff zone before marking staff")
-    p.add_argument("--staff-zone-visits", type=int, default=1, help="separate confirmed zone visits required (raise to 2 for ambiguous zones)")
-    p.add_argument("--staff-sticky", action=argparse.BooleanOptionalAction, default=True, help="keep the staff label after leaving the zone (default: on)")
-    p.add_argument("--staff-learn", action=argparse.BooleanOptionalAction, default=True, help="learn the uniform appearance from zone-confirmed staff (default: on)")
-    p.add_argument("--staff-learn-similarity", type=float, default=0.85, help="appearance similarity needed to inherit a learned staff uniform (0-1)")
-    p.add_argument("--staff-learn-margin", type=float, default=0.04, help="learned staff appearance must beat the closest customer appearance by this margin")
-    p.add_argument("--staff-learn-achromatic", action=argparse.BooleanOptionalAction, default=False, help="allow learned colour transfer for black/white/grey uniforms (default: off; needs a customer zone)")
-    p.add_argument("--staff-evidence-window", type=float, default=6.0, help="seconds of recent evidence used for colour/learned ratios (never lifetime)")
-    p.add_argument("--staff-identity-similarity", type=float, default=0.72, help="deep-ReID similarity needed to inherit a staff identity (0-1)")
-    p.add_argument("--staff-identity-guard", action=argparse.BooleanOptionalAction, default=True, help="release a sticky label when the track's identity visibly changes (default: on)")
-    p.add_argument("--staff-color-ratio", type=float, default=0.6, help="fraction of samples that must match --uniform")
-    p.add_argument("--staff-debug", action="store_true", help="print why a track was classified as staff")
-    p.add_argument("--behavior", action=argparse.BooleanOptionalAction, default=True, help="enable temporal behavior features for staff classification (default: on)")
-    p.add_argument("--behavior-window", type=float, default=600.0, help="sliding time window (seconds) for behavior features")
-    p.add_argument("--behavior-min-tables", type=int, default=2, help="minimum distinct tables visited before behavior-based staff classification")
-    p.add_argument("--service-zone", action="append", default=None, help="service-only zone polygon for behavior tracking (repeatable)")
-    p.add_argument("--service-corridor", action="append", default=None, help="service corridor polygon for behavior tracking (repeatable)")
-    p.add_argument("--frame-skip", type=int, default=1, help="process every Nth frame (1 = all)")
-    p.add_argument("--api-url", default=None, help="e.g. http://localhost:8000/events (omit = dry run)")
-    p.add_argument("--kafka-broker", default=None, help="Kafka broker address (e.g. localhost:9092) to stream events via Kafka")
-    p.add_argument("--kafka-topic", default="dinesight.events.raw", help="Kafka topic for events")
-    p.add_argument("--events-file", default="events.jsonl", help="local copy of every event ('' to disable)")
+    p.add_argument(
+        "--device", default=None, help="device for the tracker (auto if omitted)"
+    )
+    p.add_argument(
+        "--with-reid",
+        action="store_true",
+        help="enable appearance Re-ID in the tracker (slower)",
+    )
+    p.add_argument(
+        "--staff-zone",
+        default=None,
+        help="staff-only zone polygon: 'x1,y1;x2,y2;...' normalized 0..1 (behind the bar / kitchen door)",
+    )
+    p.add_argument(
+        "--customer-zone",
+        default=None,
+        help="customer queue polygon (overlaps staff zone, e.g. counter front); presence there never counts as staff evidence",
+    )
+    p.add_argument(
+        "--uniform",
+        default=None,
+        help="staff uniform HSV range: 'h_lo,h_hi,s_min,v_min'",
+    )
+    p.add_argument(
+        "--staff-min-seconds",
+        type=float,
+        default=2.0,
+        help="seconds of observation before classifying staff",
+    )
+    p.add_argument(
+        "--staff-zone-dwell",
+        type=float,
+        default=3.0,
+        help="seconds spent in the staff zone before marking staff",
+    )
+    p.add_argument(
+        "--staff-zone-visits",
+        type=int,
+        default=1,
+        help="separate confirmed zone visits required (raise to 2 for ambiguous zones)",
+    )
+    p.add_argument(
+        "--staff-sticky",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="keep the staff label after leaving the zone (default: on)",
+    )
+    p.add_argument(
+        "--staff-learn",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="learn the uniform appearance from zone-confirmed staff (default: on)",
+    )
+    p.add_argument(
+        "--staff-learn-similarity",
+        type=float,
+        default=0.85,
+        help="appearance similarity needed to inherit a learned staff uniform (0-1)",
+    )
+    p.add_argument(
+        "--staff-learn-margin",
+        type=float,
+        default=0.04,
+        help="learned staff appearance must beat the closest customer appearance by this margin",
+    )
+    p.add_argument(
+        "--staff-learn-achromatic",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="allow learned colour transfer for black/white/grey uniforms (default: off; needs a customer zone)",
+    )
+    p.add_argument(
+        "--staff-evidence-window",
+        type=float,
+        default=6.0,
+        help="seconds of recent evidence used for colour/learned ratios (never lifetime)",
+    )
+    p.add_argument(
+        "--staff-identity-similarity",
+        type=float,
+        default=0.72,
+        help="deep-ReID similarity needed to inherit a staff identity (0-1)",
+    )
+    p.add_argument(
+        "--staff-identity-guard",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="release a sticky label when the track's identity visibly changes (default: on)",
+    )
+    p.add_argument(
+        "--staff-color-ratio",
+        type=float,
+        default=0.6,
+        help="fraction of samples that must match --uniform",
+    )
+    p.add_argument(
+        "--staff-debug",
+        action="store_true",
+        help="print why a track was classified as staff",
+    )
+    p.add_argument(
+        "--behavior",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="enable temporal behavior features for staff classification (default: on)",
+    )
+    p.add_argument(
+        "--behavior-window",
+        type=float,
+        default=600.0,
+        help="sliding time window (seconds) for behavior features",
+    )
+    p.add_argument(
+        "--behavior-min-tables",
+        type=int,
+        default=2,
+        help="minimum distinct tables visited before behavior-based staff classification",
+    )
+    p.add_argument(
+        "--service-zone",
+        action="append",
+        default=None,
+        help="service-only zone polygon for behavior tracking (repeatable)",
+    )
+    p.add_argument(
+        "--service-corridor",
+        action="append",
+        default=None,
+        help="service corridor polygon for behavior tracking (repeatable)",
+    )
+    p.add_argument(
+        "--frame-skip", type=int, default=1, help="process every Nth frame (1 = all)"
+    )
+    p.add_argument(
+        "--api-url",
+        default=None,
+        help="e.g. http://localhost:8000/events (omit = dry run)",
+    )
+    p.add_argument(
+        "--kafka-broker",
+        default=None,
+        help="Kafka broker address (e.g. localhost:9092) to stream events via Kafka",
+    )
+    p.add_argument(
+        "--kafka-topic", default="dinesight.events.raw", help="Kafka topic for events"
+    )
+    p.add_argument(
+        "--events-file",
+        default="events.jsonl",
+        help="local copy of every event ('' to disable)",
+    )
     p.add_argument("--show", action="store_true", help="show a preview window")
-    p.add_argument("--out-video", default=None, help="save the annotated video (e.g. out.avi)")
-    p.add_argument("--realtime", action="store_true", help="file input: play at the video's real speed")
-    p.add_argument("--loop", action="store_true", help="file input: restart when the video ends")
+    p.add_argument(
+        "--out-video", default=None, help="save the annotated video (e.g. out.avi)"
+    )
+    p.add_argument(
+        "--realtime",
+        action="store_true",
+        help="file input: play at the video's real speed",
+    )
+    p.add_argument(
+        "--loop", action="store_true", help="file input: restart when the video ends"
+    )
     return p.parse_args()
 
 
@@ -556,46 +913,73 @@ def main() -> None:
     monitor: Optional[TableMonitor] = None
     room: Optional[RoomCounter] = None
     tables: Dict[str, Any] = {}
+    calibration = None
 
     if args.mode == "all":
         entrance_cam = explicit_camera_id or "entrance"
         wide_cam = explicit_camera_id or "wide"
 
         counter = ZoneCounter(
-            camera_id=entrance_cam, outside=args.outside, door=args.door, inside=args.inside,
-            anchor="bottom", stable_frames=args.stable_frames, door_timeout=args.door_timeout,
+            camera_id=entrance_cam,
+            outside=args.outside,
+            door=args.door,
+            inside=args.inside,
+            anchor="bottom",
+            stable_frames=args.stable_frames,
+            door_timeout=args.door_timeout,
         )
-        tables_path = args.tables_file or ("tables.json" if os.path.exists("tables.json") else None)
+        tables_path = args.tables_file or (
+            "tables.json" if os.path.exists("tables.json") else None
+        )
         if tables_path and os.path.exists(tables_path):
             tables.update(load_tables_file(tables_path))
         for name, poly in args.table or []:
             tables[name] = poly
         if tables:
             monitor = TableMonitor(
-                tables, camera_id=wide_cam, anchor="center",
-                occupy_after_s=args.occupy_after, free_after_s=args.free_after, gap_tolerance_s=args.gap_tolerance,
+                tables,
+                camera_id=wide_cam,
+                anchor="center",
+                occupy_after_s=args.occupy_after,
+                free_after_s=args.free_after,
+                gap_tolerance_s=args.gap_tolerance,
                 sticky_staff=args.staff_sticky,
             )
             print(f"[init] mode=all  tables loaded: {sorted(tables.keys())}")
         else:
             print("[init] mode=all  tables: none (pass --tables-file to track tables)")
-        polygon = load_room_file(args.room_file) if args.room_file else (args.room or DEFAULT_ROOM)
+        polygon = (
+            load_room_file(args.room_file)
+            if args.room_file
+            else (args.room or DEFAULT_ROOM)
+        )
         room = RoomCounter(
-            polygon, camera_id=wide_cam, anchor="center",
-            window_s=args.count_window, interval_s=args.count_interval,
+            polygon,
+            camera_id=wide_cam,
+            anchor="center",
+            window_s=args.count_window,
+            interval_s=args.count_interval,
             sticky_staff=args.staff_sticky,
         )
-        print(f"[init] mode=all  counter=active ({entrance_cam})  room={len(polygon)}pts ({wide_cam})  tables={'active' if monitor else 'none'}")
+        print(
+            f"[init] mode=all  counter=active ({entrance_cam})  room={len(polygon)}pts ({wide_cam})  tables={'active' if monitor else 'none'}"
+        )
     elif args.mode == "tables":
         if args.tables_file:
             tables.update(load_tables_file(args.tables_file))
         for name, poly in args.table or []:
             tables[name] = poly
         if not tables:
-            raise SystemExit("--mode tables needs --tables-file tables.json or at least one --table T1=x,y;x,y;x,y")
+            raise SystemExit(
+                "--mode tables needs --tables-file tables.json or at least one --table T1=x,y;x,y;x,y"
+            )
         monitor = TableMonitor(
-            tables, camera_id=args.camera_id, anchor=args.anchor,
-            occupy_after_s=args.occupy_after, free_after_s=args.free_after, gap_tolerance_s=args.gap_tolerance,
+            tables,
+            camera_id=args.camera_id,
+            anchor=args.anchor,
+            occupy_after_s=args.occupy_after,
+            free_after_s=args.free_after,
+            gap_tolerance_s=args.gap_tolerance,
             sticky_staff=args.staff_sticky,
         )
         print(f"[init] mode=tables  tables={sorted(tables)}")
@@ -604,33 +988,88 @@ def main() -> None:
             tables.update(load_tables_file(args.tables_file))
         for name, poly in args.table or []:
             tables[name] = poly
-        polygon = load_room_file(args.room_file) if args.room_file else (args.room or DEFAULT_ROOM)
+        polygon = (
+            load_room_file(args.room_file)
+            if args.room_file
+            else (args.room or DEFAULT_ROOM)
+        )
         room = RoomCounter(
-            polygon, camera_id=args.camera_id, anchor=args.anchor,
-            window_s=args.count_window, interval_s=args.count_interval,
+            polygon,
+            camera_id=args.camera_id,
+            anchor=args.anchor,
+            window_s=args.count_window,
+            interval_s=args.count_interval,
             sticky_staff=args.staff_sticky,
         )
-        print(f"[init] mode=room  polygon={len(polygon)} points  window={args.count_window}s  every={args.count_interval}s")
+        print(
+            f"[init] mode=room  polygon={len(polygon)} points  window={args.count_window}s  every={args.count_interval}s"
+        )
     else:
         counter = ZoneCounter(
-            camera_id=args.camera_id, outside=args.outside, door=args.door, inside=args.inside,
-            anchor=args.anchor, stable_frames=args.stable_frames, door_timeout=args.door_timeout,
+            camera_id=args.camera_id,
+            outside=args.outside,
+            door=args.door,
+            inside=args.inside,
+            anchor=args.anchor,
+            stable_frames=args.stable_frames,
+            door_timeout=args.door_timeout,
         )
+
+        calibration = None
+
+    if args.heatmap_space == "plan":
+        if not args.plan_id:
+            raise SystemExit("--heatmap-space plan requires --plan-id")
+
+        if not args.calibration:
+            raise SystemExit("--heatmap-space plan requires --calibration")
+
+        try:
+            calibration = load_calibration(args.calibration)
+        except Exception as e:
+            raise SystemExit(f"[calibration] Failed to load calibration: {e}")
+
+        if calibration.camera_id != args.camera_id:
+            raise SystemExit(
+                f"[calibration] Camera mismatch: "
+                f"file={calibration.camera_id}, requested={args.camera_id}"
+            )
+
+        if calibration.plan_id != args.plan_id:
+            raise SystemExit(
+                f"[calibration] Plan mismatch: "
+                f"file={calibration.plan_id}, requested={args.plan_id}"
+            )
+
+        print(
+            f"[calibration] loaded camera={calibration.camera_id} "
+            f"plan={calibration.plan_id}"
+        )
+
+    heatmap = HeatmapAggregator(
+        camera_id=args.camera_id,
+        space=args.heatmap_space,
+        calibration=calibration,
+    )
 
     print("[init] loading detector ...")
     load_model(args.weights)
     tracker = Tracker(device=args.device, with_reid=args.with_reid)
-    heatmap = HeatmapAggregator(camera_id=args.camera_id)
 
     service_zones = [parse_staff_polygon(z) for z in (args.service_zone or [])]
     service_corridors = [parse_staff_polygon(c) for c in (args.service_corridor or [])]
-    customer_zones = [parse_staff_polygon(args.customer_zone)] if args.customer_zone else []
+    customer_zones = (
+        [parse_staff_polygon(args.customer_zone)] if args.customer_zone else []
+    )
 
     behavior_tracker: Optional[BehaviorTracker] = None
-    if args.behavior and (tables or service_zones or service_corridors or args.staff_zone or args.uniform):
+    if args.behavior and (
+        tables or service_zones or service_corridors or args.staff_zone or args.uniform
+    ):
         behavior_tracker = BehaviorTracker(
             tables=tables or None,
-            service_zones=service_zones or ([parse_staff_polygon(args.staff_zone)] if args.staff_zone else None),
+            service_zones=service_zones
+            or ([parse_staff_polygon(args.staff_zone)] if args.staff_zone else None),
             service_corridors=service_corridors or None,
             customer_zones=customer_zones or None,
             window_s=args.behavior_window,
@@ -644,8 +1083,12 @@ def main() -> None:
     staff_clf: Optional[StaffClassifier] = None
     if args.staff_zone or args.uniform or behavior_tracker is not None:
         staff_clf = StaffClassifier(
-            staff_zone=parse_staff_polygon(args.staff_zone) if args.staff_zone else None,
-            customer_zone=parse_staff_polygon(args.customer_zone) if args.customer_zone else None,
+            staff_zone=(
+                parse_staff_polygon(args.staff_zone) if args.staff_zone else None
+            ),
+            customer_zone=(
+                parse_staff_polygon(args.customer_zone) if args.customer_zone else None
+            ),
             uniform=UniformColor.parse(args.uniform) if args.uniform else None,
             min_seconds=args.staff_min_seconds,
             zone_dwell_s=args.staff_zone_dwell,
@@ -679,34 +1122,44 @@ def main() -> None:
         kafka_broker=args.kafka_broker,
         kafka_topic=args.kafka_topic,
     )
+
+    # Sync table polygons with the backend (best effort)
     if args.api_url and monitor is not None and monitor.polygons:
         try:
             base_url = args.api_url.rsplit("/events", 1)[0]
             tables_url = f"{base_url}/tables"
-            payload = json.dumps({
-                "camera_id": args.camera_id or "wide",
-                "source": "automatic",
-                "tables": monitor.polygons,
-            }).encode("utf-8")
+            payload = json.dumps(
+                {
+                    "camera_id": args.camera_id or "wide",
+                    "source": "automatic",
+                    "tables": monitor.polygons,
+                }
+            ).encode("utf-8")
             req = urllib.request.Request(
                 tables_url,
                 data=payload,
                 headers={"Content-Type": "application/json"},
                 method="PUT",
             )
-            with urllib.request.urlopen(req, timeout=5.0) as resp:
-                print(f"[init] synced {len(monitor.polygons)} tables with backend: {tables_url}")
+            with urllib.request.urlopen(req, timeout=5.0):
+                print(
+                    f"[init] synced {len(monitor.polygons)} tables with backend: {tables_url}"
+                )
         except Exception as e:
             print(f"[init] note: tables sync with backend skipped ({e})")
+
     source = FrameSource(args.source, realtime=args.realtime, loop=args.loop)
-    print(f"[init] source={args.source}  camera_id={args.camera_id}  "
-          f"api={'OFF (dry run)' if not args.api_url else args.api_url}")
+    print(
+        f"[init] source={args.source}  camera_id={args.camera_id}  "
+        f"api={'OFF (dry run)' if not args.api_url else args.api_url}"
+    )
 
     writer: Optional[cv2.VideoWriter] = None
     writer_size: Tuple[int, int] = (0, 0)
     fps_ema = 0.0
     idx = -1
     last_ts = None
+    calibration_size_checked = False
     try:
         while True:
             ok, frame = source.read()
@@ -722,6 +1175,21 @@ def main() -> None:
                 continue
 
             frame = resize_frame(frame, args.width)
+
+            if calibration is not None and not calibration_size_checked:
+                actual_size = (frame.shape[1], frame.shape[0])
+                expected_size = tuple(calibration.image_size)
+
+                if actual_size != expected_size:
+                    raise SystemExit(
+                        f"[calibration] Image size mismatch: "
+                        f"calibration={expected_size}, video={actual_size}. "
+                        f"Use the same frame dimensions used during calibration."
+                    )
+
+                calibration_size_checked = True
+                print(f"[calibration] image size verified: {actual_size}")
+
             t0 = time.time()
             # 1. Detection
             dets = detect(frame, conf=args.conf, imgsz=args.imgsz)
@@ -741,13 +1209,28 @@ def main() -> None:
 
             # 5. Counting / Room counting / Table monitoring / Heatmap
             heatmap.update_tracks(tracks, frame_width, frame_height)
-            heatmap_event = heatmap.process_window(ts)
+            if args.heatmap_space == "plan" and idx % 100 == 0:
+                print(
+                    f"[heatmap-debug] "
+                    f"tracks={len(tracks)} "
+                    f"cells={len(heatmap.cell_visits)} "
+                    f"invalid={heatmap.invalid_projection_count} "
+                    f"out_of_bounds={heatmap.out_of_bounds_count}"
+                )
+
+            event_timestamp = ts if source.is_stream else datetime.now(timezone.utc)
+            heatmap_event = heatmap.process_window(
+                ts,
+                event_timestamp=event_timestamp,
+            )
             if heatmap_event is not None:
                 new_events.append(heatmap_event)
 
             if args.mode == "all":
                 if counter is not None:
-                    new_events.extend(counter.update(tracks, frame.shape, frame_idx=idx))
+                    new_events.extend(
+                        counter.update(tracks, frame.shape, frame_idx=idx)
+                    )
                 if monitor is not None:
                     new_events.extend(monitor.update(tracks, frame.shape, ts))
                 if room is not None:
@@ -822,13 +1305,27 @@ def main() -> None:
                         h, w = frame.shape[:2]
                         writer_size = (w, h)
                         writer = cv2.VideoWriter(
-                            args.out_video, cv2.VideoWriter_fourcc(*"MJPG"),
-                            max(1.0, source.fps / args.frame_skip), writer_size,
+                            args.out_video,
+                            cv2.VideoWriter_fourcc(*"MJPG"),
+                            max(1.0, source.fps / args.frame_skip),
+                            writer_size,
                         )
-                    out_frame = frame if (frame.shape[1], frame.shape[0]) == writer_size else cv2.resize(frame, writer_size)
+                    out_frame = (
+                        frame
+                        if (frame.shape[1], frame.shape[0]) == writer_size
+                        else cv2.resize(frame, writer_size)
+                    )
                     writer.write(out_frame)
                 if args.show:
-                    win_title = "DineSight (All Modes)" if args.mode == "all" else ("tables" if monitor is not None else "room" if room is not None else "entry/exit")
+                    win_title = (
+                        "DineSight (All Modes)"
+                        if args.mode == "all"
+                        else (
+                            "tables"
+                            if monitor is not None
+                            else "room" if room is not None else "entry/exit"
+                        )
+                    )
                     cv2.imshow(win_title, frame)
                     if (cv2.waitKey(1) & 0xFF) == ord("q"):
                         break
@@ -853,19 +1350,31 @@ def main() -> None:
                 print(f"[main] session flush skipped ({e})")
         sender.stop()
         if args.mode == "all":
-            tab_str = f"  tables occupied now={monitor.occupied_count}/{len(monitor.polygons)}" if monitor else ""
+            tab_str = (
+                f"  tables occupied now={monitor.occupied_count}/{len(monitor.polygons)}"
+                if monitor
+                else ""
+            )
             room_str = f"  people in room={room.stable_count}" if room else ""
-            print(f"[done] frames read={idx + 1}  entered={counter.entered}  exited={counter.exited}{room_str}{tab_str}  "
-                  f"sent={sender.sent}  rejected={sender.rejected}")
+            print(
+                f"[done] frames read={idx + 1}  entered={counter.entered}  exited={counter.exited}{room_str}{tab_str}  "
+                f"sent={sender.sent}  rejected={sender.rejected}"
+            )
         elif room is not None:
-            print(f"[done] frames read={idx + 1}  people now={room.stable_count}  "
-                  f"sent={sender.sent}  rejected={sender.rejected}")
+            print(
+                f"[done] frames read={idx + 1}  people now={room.stable_count}  "
+                f"sent={sender.sent}  rejected={sender.rejected}"
+            )
         elif monitor is not None:
-            print(f"[done] frames read={idx + 1}  tables occupied now={monitor.occupied_count}/{len(monitor.polygons)}  "
-                  f"sent={sender.sent}  rejected={sender.rejected}")
+            print(
+                f"[done] frames read={idx + 1}  tables occupied now={monitor.occupied_count}/{len(monitor.polygons)}  "
+                f"sent={sender.sent}  rejected={sender.rejected}"
+            )
         else:
-            print(f"[done] frames read={idx + 1}  entered={counter.entered}  exited={counter.exited}  "
-                  f"sent={sender.sent}  rejected={sender.rejected}")
+            print(
+                f"[done] frames read={idx + 1}  entered={counter.entered}  exited={counter.exited}  "
+                f"sent={sender.sent}  rejected={sender.rejected}"
+            )
 
 
 if __name__ == "__main__":
