@@ -1,6 +1,6 @@
 """
 cv/main.py  --  CV pipeline for ONE camera:
-    source (file / RTSP / webcam) -> detect() -> Tracker.update() -> analyzer -> events -> API
+    source (file / RTSP / webcam) -> detect() -> Tracker.update() -> BehaviorTracker -> StaffClassifier -> analyzer -> events -> API
 
     --mode counting  (default)  entrance camera: ZoneCounter  -> "enter" / "exit" events
     --mode tables               wide camera:     TableMonitor -> "table_occupied" / "table_free" events
@@ -53,6 +53,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
+from behavior import BehaviorTracker
 from counting import DEFAULT_DOOR, DEFAULT_INSIDE, DEFAULT_OUTSIDE, ZoneCounter, parse_polygon
 from detection import detect, load_model
 from room_count import DEFAULT_ROOM, RoomCounter, load_room_file
@@ -79,7 +80,6 @@ except ImportError:
         from kafka.producer import DineSightKafkaProducer
     except ImportError:
         DineSightKafkaProducer = None
-
 
 
 # ====================================================================== resize
@@ -320,7 +320,6 @@ ZONE_COLORS = {"outside": (70, 70, 255), "door": (0, 215, 255), "inside": (70, 2
 def draw_overlay(frame, tracks: List[Dict[str, Any]], counter: ZoneCounter, fps: float) -> None:
     h, w = frame.shape[:2]
 
-    # semi-transparent zones + outlines + names
     layer = frame.copy()
     polys = {}
     for name, poly in counter.polygons.items():
@@ -337,7 +336,7 @@ def draw_overlay(frame, tracks: List[Dict[str, Any]], counter: ZoneCounter, fps:
         x1, y1, x2, y2 = [int(round(v)) for v in trk["bbox"]]
         tid = int(trk["track_id"])
         col = _color(tid)
-        zone = counter._state.get(tid, {}).get("stable_zone") or "?"      # zone the counter currently believes
+        zone = counter._state.get(tid, {}).get("stable_zone") or "?"
         cv2.rectangle(frame, (x1, y1), (x2, y2), col, 2)
         label = f"ID {tid} [{zone}]"
         (tw, _th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
@@ -351,7 +350,7 @@ def draw_overlay(frame, tracks: List[Dict[str, Any]], counter: ZoneCounter, fps:
 
 
 STATUS_COLORS = {"occupied": (60, 60, 255), "free": (70, 200, 70),
-                 "available": (70, 200, 70)}   # BGR: red / green (free == available)
+                 "available": (70, 200, 70)}   # BGR: red / green
 
 
 def draw_tables_overlay(frame, tracks: List[Dict[str, Any]], monitor: TableMonitor, fps: float, ts: float) -> None:
@@ -424,7 +423,6 @@ def draw_all_overlay(
 ) -> None:
     h, w = frame.shape[:2]
 
-    # 1) Room boundary
     if room is not None:
         pts = np.array([(int(x * w), int(y * h)) for x, y in room.polygon], dtype=np.int32)
         layer = frame.copy()
@@ -432,7 +430,6 @@ def draw_all_overlay(
         cv2.addWeighted(layer, 0.10, frame, 0.90, 0, frame)
         cv2.polylines(frame, [pts], True, ROOM_COLOR, 1)
 
-    # 2) Entry/exit zones
     if counter is not None:
         layer = frame.copy()
         polys = {}
@@ -446,7 +443,6 @@ def draw_all_overlay(
             x0, y0 = pts.min(axis=0)
             cv2.putText(frame, name.upper(), (int(x0) + 4, max(44, int(y0) + 20)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, ZONE_COLORS[name], 1)
 
-    # 3) Tables
     if monitor is not None:
         status = monitor.status()
         layer = frame.copy()
@@ -461,13 +457,9 @@ def draw_all_overlay(
             col = STATUS_COLORS[st["status"]]
             cv2.polylines(frame, [pts], True, col, 2)
             x0, y0 = pts.min(axis=0)
-            if st["status"] == "occupied":
-                label = f"{name} ({st['people']})"
-            else:
-                label = f"{name} FREE"
+            label = f"{name} ({st['people']})" if st["status"] == "occupied" else f"{name} FREE"
             cv2.putText(frame, label, (int(x0) + 4, max(44, int(y0) + 16)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1)
 
-    # 4) Person tracks
     for trk in tracks:
         x1, y1, x2, y2 = [int(round(v)) for v in trk["bbox"]]
         tid = int(trk["track_id"])
@@ -476,7 +468,6 @@ def draw_all_overlay(
         cx, cy = int((x1 + x2) / 2), int((y1 + y2) / 2)
         cv2.circle(frame, (cx, cy), 3, (0, 0, 255), -1)
 
-    # 5) Top status bar with all metrics
     bar_items = []
     if counter is not None:
         bar_items.append(f"IN {counter.entered}  OUT {counter.exited}")
@@ -491,13 +482,12 @@ def draw_all_overlay(
     cv2.putText(frame, text, (8, 21), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
 
-
 # ====================================================================== main loop
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="CV pipeline for one camera: entry/exit counting or table occupancy")
     p.add_argument("--source", required=True, help="video file, rtsp://... URL, or webcam index (0)")
     p.add_argument("--mode", choices=["counting", "tables", "room", "all"], default="counting",
-                   help="counting = entrance camera, tables = wide camera (table occupancy), room = wide camera (people in the room), all = all features together")
+                   help="counting = entrance camera, tables = wide camera (table occupancy), room = wide camera (people in the hall), all = all features together")
     p.add_argument("--camera-id", default=None, help="camera_id written in every event (default: entrance, or wide in tables / room mode)")
     p.add_argument("--outside", type=parse_polygon, default=DEFAULT_OUTSIDE, help="outside zone: 'x1,y1;x2,y2;x3,y3;...' normalized 0..1")
     p.add_argument("--door", type=parse_polygon, default=DEFAULT_DOOR, help="door zone (the area people must pass through)")
@@ -536,6 +526,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--staff-identity-guard", action=argparse.BooleanOptionalAction, default=True, help="release a sticky label when the track's identity visibly changes (default: on)")
     p.add_argument("--staff-color-ratio", type=float, default=0.6, help="fraction of samples that must match --uniform")
     p.add_argument("--staff-debug", action="store_true", help="print why a track was classified as staff")
+    p.add_argument("--behavior", action=argparse.BooleanOptionalAction, default=True, help="enable temporal behavior features for staff classification (default: on)")
+    p.add_argument("--behavior-window", type=float, default=600.0, help="sliding time window (seconds) for behavior features")
+    p.add_argument("--behavior-min-tables", type=int, default=2, help="minimum distinct tables visited before behavior-based staff classification")
+    p.add_argument("--service-zone", action="append", default=None, help="service-only zone polygon for behavior tracking (repeatable)")
+    p.add_argument("--service-corridor", action="append", default=None, help="service corridor polygon for behavior tracking (repeatable)")
     p.add_argument("--frame-skip", type=int, default=1, help="process every Nth frame (1 = all)")
     p.add_argument("--api-url", default=None, help="e.g. http://localhost:8000/events (omit = dry run)")
     p.add_argument("--kafka-broker", default=None, help="Kafka broker address (e.g. localhost:9092) to stream events via Kafka")
@@ -551,6 +546,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     args.frame_skip = max(1, args.frame_skip)
+    explicit_camera_id = args.camera_id
     if args.camera_id is None:
         args.camera_id = "wide" if args.mode in ("tables", "room") else "entrance"
     if args.anchor is None:
@@ -559,14 +555,16 @@ def main() -> None:
     counter: Optional[ZoneCounter] = None
     monitor: Optional[TableMonitor] = None
     room: Optional[RoomCounter] = None
+    tables: Dict[str, Any] = {}
+
     if args.mode == "all":
-        # 1. Entry / Exit counter
+        entrance_cam = explicit_camera_id or "entrance"
+        wide_cam = explicit_camera_id or "wide"
+
         counter = ZoneCounter(
-            camera_id="entrance", outside=args.outside, door=args.door, inside=args.inside,
+            camera_id=entrance_cam, outside=args.outside, door=args.door, inside=args.inside,
             anchor="bottom", stable_frames=args.stable_frames, door_timeout=args.door_timeout,
         )
-        # 2. Table monitor
-        tables: Dict[str, Any] = {}
         tables_path = args.tables_file or ("tables.json" if os.path.exists("tables.json") else None)
         if tables_path and os.path.exists(tables_path):
             tables.update(load_tables_file(tables_path))
@@ -574,23 +572,21 @@ def main() -> None:
             tables[name] = poly
         if tables:
             monitor = TableMonitor(
-                tables, camera_id="wide", anchor="center",
+                tables, camera_id=wide_cam, anchor="center",
                 occupy_after_s=args.occupy_after, free_after_s=args.free_after, gap_tolerance_s=args.gap_tolerance,
                 sticky_staff=args.staff_sticky,
             )
             print(f"[init] mode=all  tables loaded: {sorted(tables.keys())}")
         else:
             print("[init] mode=all  tables: none (pass --tables-file to track tables)")
-        # 3. Room counter
         polygon = load_room_file(args.room_file) if args.room_file else (args.room or DEFAULT_ROOM)
         room = RoomCounter(
-            polygon, camera_id="wide", anchor="center",
+            polygon, camera_id=wide_cam, anchor="center",
             window_s=args.count_window, interval_s=args.count_interval,
             sticky_staff=args.staff_sticky,
         )
-        print(f"[init] mode=all  counter=active  room={len(polygon)}pts  tables={'active' if monitor else 'none'}")
+        print(f"[init] mode=all  counter=active ({entrance_cam})  room={len(polygon)}pts ({wide_cam})  tables={'active' if monitor else 'none'}")
     elif args.mode == "tables":
-        tables: Dict[str, Any] = {}
         if args.tables_file:
             tables.update(load_tables_file(args.tables_file))
         for name, poly in args.table or []:
@@ -604,6 +600,10 @@ def main() -> None:
         )
         print(f"[init] mode=tables  tables={sorted(tables)}")
     elif args.mode == "room":
+        if args.tables_file and os.path.exists(args.tables_file):
+            tables.update(load_tables_file(args.tables_file))
+        for name, poly in args.table or []:
+            tables[name] = poly
         polygon = load_room_file(args.room_file) if args.room_file else (args.room or DEFAULT_ROOM)
         room = RoomCounter(
             polygon, camera_id=args.camera_id, anchor=args.anchor,
@@ -621,8 +621,28 @@ def main() -> None:
     load_model(args.weights)
     tracker = Tracker(device=args.device, with_reid=args.with_reid)
     heatmap = HeatmapAggregator(camera_id=args.camera_id)
+
+    service_zones = [parse_staff_polygon(z) for z in (args.service_zone or [])]
+    service_corridors = [parse_staff_polygon(c) for c in (args.service_corridor or [])]
+    customer_zones = [parse_staff_polygon(args.customer_zone)] if args.customer_zone else []
+
+    behavior_tracker: Optional[BehaviorTracker] = None
+    if args.behavior and (tables or service_zones or service_corridors or args.staff_zone or args.uniform):
+        behavior_tracker = BehaviorTracker(
+            tables=tables or None,
+            service_zones=service_zones or ([parse_staff_polygon(args.staff_zone)] if args.staff_zone else None),
+            service_corridors=service_corridors or None,
+            customer_zones=customer_zones or None,
+            window_s=args.behavior_window,
+        )
+        print(
+            f"[init] behavior tracker active (window={args.behavior_window}s, "
+            f"min_tables={args.behavior_min_tables}, tables={len(tables)}, "
+            f"service_zones={len(service_zones)}, corridors={len(service_corridors)})"
+        )
+
     staff_clf: Optional[StaffClassifier] = None
-    if args.staff_zone or args.uniform:
+    if args.staff_zone or args.uniform or behavior_tracker is not None:
         staff_clf = StaffClassifier(
             staff_zone=parse_staff_polygon(args.staff_zone) if args.staff_zone else None,
             customer_zone=parse_staff_polygon(args.customer_zone) if args.customer_zone else None,
@@ -638,17 +658,21 @@ def main() -> None:
             evidence_window_s=args.staff_evidence_window,
             identity_similarity=args.staff_identity_similarity,
             identity_guard=args.staff_identity_guard,
+            behavior_enabled=args.behavior,
+            behavior_window_s=args.behavior_window,
+            behavior_min_tables=args.behavior_min_tables,
             sticky=args.staff_sticky,
             debug=args.staff_debug,
         )
         print(
             f"[init] staff classifier active (zone={'yes' if args.staff_zone else 'no'}, "
             f"customer_zone={'yes' if args.customer_zone else 'no'}, "
-            f"uniform={'yes' if args.uniform else 'no'}, min_seconds={args.staff_min_seconds}s, "
-            f"zone_dwell={args.staff_zone_dwell}s, visits={args.staff_zone_visits}, "
-            f"sticky={'yes' if args.staff_sticky else 'no'}, "
-            f"learn={'yes' if args.staff_learn else 'no'})"
+            f"uniform={'yes' if args.uniform else 'no'}, "
+            f"behavior={'yes' if args.behavior else 'no'}, "
+            f"min_seconds={args.staff_min_seconds}s, "
+            f"sticky={'yes' if args.staff_sticky else 'no'})"
         )
+
     sender = EventSender(
         args.api_url,
         args.events_file or None,
@@ -688,7 +712,7 @@ def main() -> None:
             ok, frame = source.read()
             if not ok:
                 break
-            if frame is None:                       # stream: no new frame yet
+            if frame is None:
                 if args.show and (cv2.waitKey(1) & 0xFF) == ord("q"):
                     break
                 continue
@@ -697,27 +721,30 @@ def main() -> None:
             if idx % args.frame_skip:
                 continue
 
-            frame = resize_frame(frame, args.width)      # every frame, so the line always matches it
+            frame = resize_frame(frame, args.width)
             t0 = time.time()
-            dets = detect(frame, conf=args.conf, imgsz=args.imgsz)       # Contract 1
-            tracks = tracker.update(dets, frame)                         # Contract 2 (CV-2 order: dets, frame)
-            ts = time.time() if source.is_stream else idx / source.fps     # seconds (video time for files)
+            # 1. Detection
+            dets = detect(frame, conf=args.conf, imgsz=args.imgsz)
+            # 2. Tracking
+            tracks = tracker.update(dets, frame)
+            ts = time.time() if source.is_stream else idx / source.fps
             last_ts = ts
+            # 3. BehaviorTracker update
+            if behavior_tracker is not None:
+                tracks = behavior_tracker.update(tracks, frame.shape, ts)
+            # 4. StaffClassifier update
             if staff_clf is not None:
                 tracks = staff_clf.update(tracks, frame, ts)
             new_events = []
 
             frame_height, frame_width = frame.shape[:2]
 
-            # Heatmap receives the same tracked people (including is_staff metadata)
-            # that are passed to the downstream CV analyzers.
+            # 5. Counting / Room counting / Table monitoring / Heatmap
             heatmap.update_tracks(tracks, frame_width, frame_height)
             heatmap_event = heatmap.process_window(ts)
             if heatmap_event is not None:
                 new_events.append(heatmap_event)
 
-            # Append analyzer events; do not replace new_events, otherwise a
-            # Heatmap event created above would be lost in single-analyzer modes.
             if args.mode == "all":
                 if counter is not None:
                     new_events.extend(counter.update(tracks, frame.shape, frame_idx=idx))
@@ -730,8 +757,9 @@ def main() -> None:
             elif room is not None:
                 new_events.extend(room.update(tracks, frame.shape, ts))
             elif counter is not None:
-                new_events.extend(counter.update(tracks, frame.shape, frame_idx=idx))  # Contract 3
+                new_events.extend(counter.update(tracks, frame.shape, frame_idx=idx))
 
+            # 6. Event generation
             for ev in new_events:
                 sender.send(ev)
                 et = ev.get("event_type", "")
@@ -812,8 +840,6 @@ def main() -> None:
             writer.release()
         if args.show:
             cv2.destroyAllWindows()
-        # Close any table session still open at the end of the video/stream so the
-        # final table_free event (with duration + max_people) is not lost.
         if monitor is not None and last_ts is not None:
             try:
                 for ev in monitor.flush(last_ts):
