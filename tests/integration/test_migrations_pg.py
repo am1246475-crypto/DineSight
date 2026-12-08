@@ -312,3 +312,38 @@ def test_duplicate_event_uid_is_rejected(other_connection):
             """,
             (timestamp + timedelta(seconds=1), event_uid),
         )
+
+def test_concurrent_reservations_cannot_double_book(
+    use_test_database, feature_table
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    start = datetime(2026, 12, 10, 12, tzinfo=timezone.utc)
+    barrier = Barrier(2)
+
+    def attempt_reservation():
+        with psycopg.connect(
+            use_test_database, autocommit=True
+        ) as conn:
+            barrier.wait(timeout=10)
+
+            try:
+                add_reservation(
+                    conn,
+                    feature_table,
+                    start,
+                    start + timedelta(hours=2),
+                )
+                return "saved"
+            except (psycopg.errors.ExclusionViolation, psycopg.errors.DeadlockDetected):
+                return "rejected"
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(
+            lambda _: attempt_reservation(),
+            range(2),
+        ))
+
+    assert results.count("saved") == 1
+    assert results.count("rejected") == 1

@@ -145,3 +145,16 @@ def test_failed_write_rolls_back_payload_and_identity(
 
     with db._pool.connection() as conn:
         assert conn.info.transaction_status == TransactionStatus.IDLE
+
+
+def test_pool_connection_is_reusable_after_success_and_failure():
+    db.save_event(room_count_event())
+
+    with pytest.raises(psycopg.errors.DivisionByZero):
+        with db.get_connection() as conn:
+            conn.execute("SELECT 1 / 0")
+
+    with db.get_connection() as conn:
+        assert conn.execute("SELECT 1").fetchone() == (1,)
+
+    assert conn.info.transaction_status == TransactionStatus.IDLE
