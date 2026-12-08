@@ -19,6 +19,11 @@ if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL is missing from .env")
 
 
+# Connection pool configuration
+POOL_MIN_SIZE = int(os.getenv("DB_POOL_MIN_SIZE", "1"))
+POOL_MAX_SIZE = int(os.getenv("DB_POOL_MAX_SIZE", "10"))
+POOL_TIMEOUT = float(os.getenv("DB_POOL_TIMEOUT", "10"))
+
 _pool = None
 
 
@@ -26,12 +31,21 @@ def open_pool():
     """Initialize the PostgreSQL connection pool."""
     global _pool
 
+    if POOL_MIN_SIZE < 0:
+        raise ValueError("DB_POOL_MIN_SIZE cannot be negative")
+
+    if POOL_MAX_SIZE < 1 or POOL_MAX_SIZE < POOL_MIN_SIZE:
+        raise ValueError("Invalid DB_POOL_MAX_SIZE")
+
+    if POOL_TIMEOUT <= 0:
+        raise ValueError("DB_POOL_TIMEOUT must be positive")
+
     if _pool is None:
         _pool = ConnectionPool(
             conninfo=DATABASE_URL,
-            min_size=1,
-            max_size=10,
-            timeout=10,
+            min_size=POOL_MIN_SIZE,
+            max_size=POOL_MAX_SIZE,
+            timeout=POOL_TIMEOUT,
             kwargs={"autocommit": True},
             open=False,
         )
@@ -180,7 +194,21 @@ def save_event(event, kafka_identity=None):
     event_type = event.get("event_type")
     camera_id = event.get("camera_id")
     track_id = event.get("track_id")
+    event_uid = event.get("event_uid")
+    schema_version = event.get("schema_version", 1)
+    camera_role = event.get("camera_role")
     meta = event.get("meta") or {}
+
+    if event_uid is not None:
+        if not isinstance(event_uid, str) or not event_uid.strip():
+            raise ValueError("event_uid must be a non-empty string")
+
+    if type(schema_version) is not int or schema_version < 1:
+        raise ValueError("schema_version must be a positive integer")
+
+    if camera_role is not None:
+        if not isinstance(camera_role, str) or not camera_role.strip():
+            raise ValueError("camera_role must be a non-empty string")
 
     if not isinstance(meta, dict):
         raise ValueError("meta must be a dictionary")
@@ -425,17 +453,30 @@ def save_event(event, kafka_identity=None):
                         "reason": "no open session",
                     }
 
-            # Insert regular event and use the existing database dedup index.
+            # Insert regular event using Event Schema v2 fields.
             cur.execute(
                 """
                 INSERT INTO events
-                    (camera_id, track_id, event_type, ts, table_id, meta)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                    (
+                        event_uid,
+                        schema_version,
+                        camera_id,
+                        camera_role,
+                        track_id,
+                        event_type,
+                        ts,
+                        table_id,
+                        meta
+                    )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT DO NOTHING
                 RETURNING id
                 """,
                 (
+                    event_uid,
+                    schema_version,
                     camera_id,
+                    camera_role,
                     track_id,
                     event_type,
                     timestamp,
@@ -953,7 +994,17 @@ def get_events(from_date=None, to_date=None, camera_id=None):
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT id, camera_id, track_id, event_type, ts, table_id, meta
+                SELECT
+                    id,
+                    event_uid,
+                    schema_version,
+                    camera_id,
+                    camera_role,
+                    track_id,
+                    event_type,
+                    ts,
+                    table_id,
+                    meta
                 FROM events
                 WHERE (%s::timestamptz IS NULL OR ts >= %s)
                   AND (%s::timestamptz IS NULL OR ts <= %s)
@@ -973,12 +1024,15 @@ def get_events(from_date=None, to_date=None, camera_id=None):
             return [
                 {
                     "id": row[0],
-                    "camera_id": row[1],
-                    "track_id": row[2],
-                    "event_type": row[3],
-                    "timestamp": row[4].isoformat(),
-                    "table_id": row[5],
-                    "meta": row[6],
+                    "event_uid": row[1],
+                    "schema_version": row[2],
+                    "camera_id": row[3],
+                    "camera_role": row[4],
+                    "track_id": row[5],
+                    "event_type": row[6],
+                    "timestamp": row[7].isoformat(),
+                    "table_id": row[8],
+                    "meta": row[9],
                 }
                 for row in cur.fetchall()
             ]

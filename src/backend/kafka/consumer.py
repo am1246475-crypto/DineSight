@@ -2,19 +2,24 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import logging
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 try:
-    from confluent_kafka import Consumer, KafkaError
+    from confluent_kafka import Consumer, KafkaError, Producer
     CONFLUENT_AVAILABLE = True
 except ImportError:
     CONFLUENT_AVAILABLE = False
+    Consumer = None
+    Producer = None
+    KafkaError = None
 
 
 # Ensure kafka dir and backend root are on sys.path
@@ -31,12 +36,16 @@ try:
         KAFKA_BOOTSTRAP_SERVERS,
         KAFKA_GROUP_ID,
         KAFKA_TOPIC_EVENTS,
+        KAFKA_TOPIC_DLQ,
+        KAFKA_DLQ_DELIVERY_TIMEOUT,
     )
 except (ImportError, ValueError):
     from config import (
         KAFKA_BOOTSTRAP_SERVERS,
         KAFKA_GROUP_ID,
         KAFKA_TOPIC_EVENTS,
+        KAFKA_TOPIC_DLQ,
+        KAFKA_DLQ_DELIVERY_TIMEOUT,
     )
 
 
@@ -47,12 +56,12 @@ class DineSightKafkaConsumer:
     """
     Kafka Consumer for DineSight events.
 
-    Reads events from Kafka, calculates processing latency,
-    persists events into PostgreSQL through save_event(),
-    and dispatches real-time updates to WebSocket clients.
+    Persists valid events into PostgreSQL and broadcasts newly saved
+    events. Permanently invalid payloads are sent to a DLQ.
 
-    Kafka offsets are committed manually only after successful
-    database processing.
+    The source offset is committed only after:
+    - successful database processing, or
+    - confirmed DLQ delivery for a permanent payload error.
     """
 
     def __init__(
@@ -73,15 +82,17 @@ class DineSightKafkaConsumer:
         self.broadcast_callback = broadcast_callback
 
         self._consumer: Optional[Any] = None
+        self._dlq_producer: Optional[Any] = None
         self._running = False
         self._thread: Optional[threading.Thread] = None
 
-        # Metrics
         self.metrics = {
             "consumed": 0,
             "saved": 0,
             "duplicates": 0,
             "ignored": 0,
+            "dead_lettered": 0,
+            "dlq_errors": 0,
             "errors": 0,
             "latest_latency_ms": 0.0,
             "avg_latency_ms": 0.0,
@@ -105,6 +116,7 @@ class DineSightKafkaConsumer:
             "max.poll.interval.ms": 300000,
         }
 
+        # Initialize the main consumer independently.
         try:
             self._consumer = Consumer(conf)
             self._consumer.subscribe([self.topic])
@@ -122,6 +134,144 @@ class DineSightKafkaConsumer:
                 exc,
             )
             self._consumer = None
+            return
+
+        # Initialize the DLQ producer independently.
+        try:
+            self._dlq_producer = Producer({
+                "bootstrap.servers": self.bootstrap_servers,
+                "client.id": f"{self.group_id}-dlq",
+                "enable.idempotence": True,
+                "acks": "all",
+                "retries": 5,
+            })
+
+            logger.info(
+                "Kafka DLQ producer initialized for topic: %s",
+                KAFKA_TOPIC_DLQ,
+            )
+
+        except Exception as exc:
+            logger.exception(
+                "Failed to initialize Kafka DLQ producer: %s",
+                exc,
+            )
+            self._dlq_producer = None
+
+    @staticmethod
+    def _is_permanent_payload_error(exc: Exception) -> bool:
+        """
+        Only malformed or invalid event payloads are permanent.
+
+        Database errors and unexpected application errors must not
+        be sent to the DLQ.
+        """
+        return isinstance(
+            exc,
+            (json.JSONDecodeError, UnicodeDecodeError, ValueError),
+        )
+
+    def _publish_to_dlq(
+        self,
+        msg: Any,
+        reason: str,
+    ) -> bool:
+        """
+        Publish the original Kafka message to the DLQ.
+
+        The original payload is Base64 encoded to preserve its exact
+        bytes, including invalid UTF-8 or malformed JSON.
+
+        Returns True only after broker delivery is confirmed.
+        """
+
+        producer = getattr(self, "_dlq_producer", None)
+
+        if producer is None:
+            logger.error("DLQ producer is unavailable.")
+            self.metrics["dlq_errors"] = (
+                self.metrics.get("dlq_errors", 0) + 1
+            )
+            return False
+
+        delivery_result = {
+            "completed": False,
+            "error": None,
+        }
+
+        def on_delivery(err: Any, delivered_msg: Any) -> None:
+            delivery_result["completed"] = True
+            delivery_result["error"] = err
+
+            if err is not None:
+                logger.error("DLQ delivery failed: %s", err)
+            else:
+                logger.info(
+                    "Message delivered to DLQ topic %s partition %s",
+                    delivered_msg.topic(),
+                    delivered_msg.partition(),
+                )
+
+        try:
+            raw_value = msg.value()
+
+            envelope = {
+                "source": {
+                    "topic": msg.topic(),
+                    "partition": msg.partition(),
+                    "offset": msg.offset(),
+                },
+                "error": {
+                    "reason": reason,
+                    "type": "permanent_payload_error",
+                },
+                "original_payload_base64": base64.b64encode(
+                    raw_value
+                ).decode("ascii"),
+                "failed_at": datetime.now(
+                    timezone.utc
+                ).isoformat(),
+            }
+
+            producer.produce(
+                topic=KAFKA_TOPIC_DLQ,
+                key=(
+                    f"{msg.topic()}:{msg.partition()}:{msg.offset()}"
+                ),
+                value=json.dumps(envelope).encode("utf-8"),
+                callback=on_delivery,
+            )
+
+            producer.poll(0)
+
+            remaining = producer.flush(
+                KAFKA_DLQ_DELIVERY_TIMEOUT
+            )
+
+            if remaining > 0:
+                logger.error(
+                    "DLQ delivery timed out; %s message(s) remain queued.",
+                    remaining,
+                )
+
+            if (
+                remaining == 0
+                and delivery_result["completed"]
+                and delivery_result["error"] is None
+            ):
+                return True
+
+            self.metrics["dlq_errors"] = (
+                self.metrics.get("dlq_errors", 0) + 1
+            )
+            return False
+
+        except Exception:
+            self.metrics["dlq_errors"] = (
+                self.metrics.get("dlq_errors", 0) + 1
+            )
+            logger.exception("Failed to publish message to DLQ.")
+            return False
 
     def process_message(
         self,
@@ -131,13 +281,7 @@ class DineSightKafkaConsumer:
         """
         Deserialize a Kafka message and save it to PostgreSQL.
 
-        ``kafka_identity`` carries the broker coordinates
-        ``{"topic", "partition", "offset"}``. It is persisted in the
-        same transaction as the event so that redelivered messages are
-        deduplicated across consumer restarts.
-
-        Returns:
-            saved / duplicate / ignored / error
+        Returns saved / duplicate / ignored / error.
         """
 
         try:
@@ -152,8 +296,13 @@ class DineSightKafkaConsumer:
 
             now = time.time()
 
-            # Calculate processing latency
             kafka_meta = event_data.pop("_kafka", {})
+
+            if not isinstance(kafka_meta, dict):
+                raise ValueError(
+                    "Kafka metadata must be a JSON object"
+                )
+
             producer_ts = kafka_meta.get("producer_ts")
 
             if producer_ts is not None:
@@ -171,8 +320,6 @@ class DineSightKafkaConsumer:
 
             self.metrics["consumed"] += 1
 
-            # Save event to PostgreSQL. The Kafka identity is persisted
-            # in the same transaction so a redelivery is a no-op.
             from db import save_event
 
             result = save_event(
@@ -201,21 +348,17 @@ class DineSightKafkaConsumer:
                     f"Unexpected save_event status: {status}"
                 )
 
-            # Broadcast only newly saved events.
-            # Broadcast failure must not invalidate DB success.
             if (
                 self.broadcast_callback
                 and status == "saved"
             ):
                 try:
                     self.broadcast_callback(event_data)
-
                 except Exception:
                     logger.exception(
                         "WebSocket broadcast failed"
                     )
 
-            # Update average latency
             if producer_ts is not None:
                 self.metrics["avg_latency_ms"] = round(
                     self.metrics["total_latency_ms"]
@@ -226,7 +369,9 @@ class DineSightKafkaConsumer:
             return result
 
         except Exception as exc:
-            self.metrics["errors"] += 1
+            self.metrics["errors"] = (
+                self.metrics.get("errors", 0) + 1
+            )
 
             logger.exception(
                 "Error processing Kafka message: %s",
@@ -236,16 +381,14 @@ class DineSightKafkaConsumer:
             return {
                 "status": "error",
                 "error": str(exc),
+                "error_type": type(exc).__name__,
+                "permanent": self._is_permanent_payload_error(exc),
             }
 
     def poll_and_process(
         self,
         timeout: float = 1.0,
     ) -> Optional[Dict[str, Any]]:
-        """
-        Poll one Kafka message, process it, then commit
-        its offset only after successful database processing.
-        """
 
         if not self._consumer:
             return None
@@ -272,8 +415,6 @@ class DineSightKafkaConsumer:
                 "error": str(msg.error()),
             }
 
-        # Broker coordinates are the idempotency key. Without them a
-        # redelivery after a restart would create duplicate rows.
         kafka_identity = {
             "topic": msg.topic(),
             "partition": msg.partition(),
@@ -295,7 +436,6 @@ class DineSightKafkaConsumer:
                 "error": "Kafka message is missing identity metadata",
             }
 
-        # Process message before committing its offset
         result = self.process_message(
             msg.value(),
             kafka_identity=kafka_identity,
@@ -303,21 +443,40 @@ class DineSightKafkaConsumer:
 
         status = result.get("status")
 
-        # Only successful processing results can be committed
-        if status not in (
-            "saved",
-            "duplicate",
-            "ignored",
-        ):
+        if status in ("saved", "duplicate", "ignored"):
+            pass
 
+        elif (
+            status == "error"
+            and result.get("permanent") is True
+        ):
+            delivered = self._publish_to_dlq(
+                msg,
+                result.get("error", "Invalid payload"),
+            )
+
+            if not delivered:
+                logger.error(
+                    "DLQ delivery was not confirmed. "
+                    "Source offset NOT committed."
+                )
+                return {
+                    "status": "error",
+                    "error": "DLQ delivery failed; source offset not committed",
+                }
+
+            self.metrics["dead_lettered"] = (
+                self.metrics.get("dead_lettered", 0) + 1
+            )
+            status = "dead_lettered"
+
+        else:
             logger.error(
                 "Message processing failed. "
                 "Kafka offset NOT committed."
             )
-
             return result
 
-        # Commit only after successful DB processing
         try:
             self._consumer.commit(
                 message=msg,
@@ -330,7 +489,9 @@ class DineSightKafkaConsumer:
             )
 
         except Exception as exc:
-            self.metrics["errors"] += 1
+            self.metrics["errors"] = (
+                self.metrics.get("errors", 0) + 1
+            )
 
             logger.exception(
                 "Kafka offset commit failed: %s",
@@ -342,10 +503,15 @@ class DineSightKafkaConsumer:
                 "error": f"Offset commit failed: {exc}",
             }
 
+        if status == "dead_lettered":
+            return {
+                "status": "dead_lettered",
+                "error": result.get("error"),
+            }
+
         return result
 
     def start_background(self) -> None:
-        """Start consumer loop in a background daemon thread."""
 
         if self._running:
             return
@@ -371,18 +537,13 @@ class DineSightKafkaConsumer:
 
     def _run_loop(self) -> None:
         """
-        Background consumer loop.
-
-        Stop consuming if a message cannot be processed,
-        so later offsets are not committed past a failed message.
+        Stop consuming if a message cannot be processed.
+        Dead-lettered messages are considered handled.
         """
 
         while self._running:
-
             try:
-                result = self.poll_and_process(
-                    timeout=0.5,
-                )
+                result = self.poll_and_process(timeout=0.5)
 
                 if (
                     result
@@ -392,7 +553,6 @@ class DineSightKafkaConsumer:
                         "Consumer stopped because "
                         "message processing failed."
                     )
-
                     self._running = False
                     break
 
@@ -400,13 +560,13 @@ class DineSightKafkaConsumer:
                 logger.exception(
                     "Unexpected exception in consumer loop"
                 )
-
-                self.metrics["errors"] += 1
+                self.metrics["errors"] = (
+                    self.metrics.get("errors", 0) + 1
+                )
                 self._running = False
                 break
 
     def stop(self) -> None:
-        """Stop consumer loop and close Kafka connection."""
 
         self._running = False
 
@@ -420,24 +580,30 @@ class DineSightKafkaConsumer:
         if self._consumer:
             try:
                 self._consumer.close()
-
                 logger.info(
                     "Kafka Consumer closed successfully."
                 )
-
             except Exception as exc:
                 logger.warning(
                     "Error closing Kafka Consumer: %s",
                     exc,
                 )
-
             finally:
                 self._consumer = None
+
+        if self._dlq_producer:
+            try:
+                self._dlq_producer.flush(
+                    KAFKA_DLQ_DELIVERY_TIMEOUT
+                )
+            except Exception:
+                logger.exception("Error flushing DLQ producer.")
+            finally:
+                self._dlq_producer = None
 
     close = stop
 
     def get_metrics(self) -> Dict[str, Any]:
-        """Return consumer processing metrics."""
 
         elapsed = max(
             0.1,
@@ -510,15 +676,10 @@ def main() -> None:
         return
 
     try:
-
         while True:
-
-            res = consumer.poll_and_process(
-                timeout=1.0,
-            )
+            res = consumer.poll_and_process(timeout=1.0)
 
             if res:
-
                 metrics = consumer.get_metrics()
 
                 print(
@@ -528,6 +689,8 @@ def main() -> None:
                     f"Saved: {metrics['saved']} | "
                     f"Duplicates: {metrics['duplicates']} | "
                     f"Ignored: {metrics['ignored']} | "
+                    f"Dead-lettered: {metrics['dead_lettered']} | "
+                    f"DLQ errors: {metrics['dlq_errors']} | "
                     f"Errors: {metrics['errors']} | "
                     f"Latency: {metrics['latest_latency_ms']} ms | "
                     f"Avg: {metrics['avg_latency_ms']} ms"

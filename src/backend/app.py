@@ -169,6 +169,9 @@ app.add_middleware(
 
 class Event(BaseModel):
     camera_id: str
+    event_uid: Optional[str] = None
+    schema_version: int = Field(default=1, ge=1)
+    camera_role: Optional[str] = None
     track_id: Optional[int] = None
 
     event_type: Literal[
@@ -188,6 +191,12 @@ class Event(BaseModel):
 
         if not self.camera_id.strip():
             raise ValueError("camera_id is required")
+
+        if self.event_uid is not None and not self.event_uid.strip():
+            raise ValueError("event_uid cannot be empty")
+
+        if self.camera_role is not None and not self.camera_role.strip():
+            raise ValueError("camera_role cannot be empty")
 
         if self.event_type in ("table_occupied", "table_free"):
             table_id = self.meta.get("table_id")

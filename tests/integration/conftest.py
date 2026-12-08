@@ -66,18 +66,46 @@ def _test_database_url() -> str:
 
 @pytest.fixture(scope="session")
 def database_url() -> str:
-    """Disposable PostgreSQL URL, with schema + migrations applied once."""
+    """Apply the base schema and all numbered migrations once."""
     url = _test_database_url()
 
     schema_sql = (BACKEND_DIR / "schema.sql").read_text(encoding="utf-8")
-    migration_sql = (
-        BACKEND_DIR / "migrations" / "001_data_analytics.sql"
+    tracking_sql = (
+        BACKEND_DIR / "migrations" / "000_migration_tracking.sql"
     ).read_text(encoding="utf-8")
 
+    migration_files = sorted(
+        path for path in (BACKEND_DIR / "migrations").glob("*.sql")
+        if path.name != "000_migration_tracking.sql"
+    )
+
     with psycopg.connect(url, autocommit=True) as conn:
-        with conn.cursor() as cur:
-            cur.execute(schema_sql)
-            cur.execute(migration_sql)
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(schema_sql)
+                cur.execute(tracking_sql)
+
+        for migration in migration_files:
+            version = migration.stem.split("_", 1)[0]
+
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT 1 FROM schema_migrations WHERE version = %s",
+                        (version,),
+                    )
+
+                    if cur.fetchone():
+                        continue
+
+                    cur.execute(migration.read_text(encoding="utf-8"))
+                    cur.execute(
+                        """
+                        INSERT INTO schema_migrations (version, name)
+                        VALUES (%s, %s)
+                        """,
+                        (version, migration.name),
+                    )
 
     return url
 
