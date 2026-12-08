@@ -170,6 +170,9 @@ class FrameSource:
         self._returned = 0
         self._stopped = False
         self._thread: Optional[threading.Thread] = None
+        self.connected = False
+        self.last_frame_at: Optional[float] = None
+        self.source_error: Optional[str] = None
 
         opened = self._open()
         if self.is_stream:
@@ -193,7 +196,9 @@ class FrameSource:
         if self.is_stream:
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         self._cap = cap
-        return cap.isOpened()
+        self.connected = bool(cap.isOpened())
+        self.source_error = None if self.connected else "source is not opened"
+        return self.connected
 
     def _reader(self) -> None:
         while not self._stopped:
@@ -204,9 +209,14 @@ class FrameSource:
                 continue
             ok, frame = self._cap.read()
             if not ok:
-                print("[source] read failed, will reconnect")
+                self.connected = False
+                self.source_error = "frame read failed; reconnecting"
+                print("[source] read failed, will reconnect", flush=True)
                 self._cap.release()
                 continue
+            self.connected = True
+            self.source_error = None
+            self.last_frame_at = time.time()
             with self._cond:
                 self._latest = frame
                 self._seq += 1
@@ -232,7 +242,12 @@ class FrameSource:
             self._open()
             ok, frame = self._cap.read()
         if not ok:
+            self.connected = False
+            self.source_error = "end of file or frame read failed"
             return False, None
+        self.connected = True
+        self.source_error = None
+        self.last_frame_at = time.time()
         if self.realtime:
             now = time.time()
             if self._next_t is None:
@@ -293,10 +308,14 @@ class EventSender:
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
-    def send(self, event: Dict[str, Any]) -> None:
+    def write_local(self, event: Dict[str, Any]) -> None:
+        """Append an event to the configured JSONL audit file without transport."""
         if self.jsonl_path:
             with self._file_lock, open(self.jsonl_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(event) + "\n")
+
+    def send(self, event: Dict[str, Any]) -> None:
+        self.write_local(event)
         if self.kafka_producer:
             self.kafka_producer.send_event(event)
         if not self.api_url:
@@ -602,6 +621,41 @@ def draw_all_overlay(
     )
 
 
+def draw_service_overlay(frame, service_monitor, ts) -> None:
+    """Optional debug-only overlay; it never changes service event decisions."""
+    active = service_monitor.active_visits(ts)
+    y = 48
+    cv2.rectangle(frame, (0, 32), (min(frame.shape[1], 520), 38 + 24 * max(1, len(active))), (0, 0, 0), -1)
+    cv2.putText(frame, "STAFF TABLE INTERACTIONS", (8, y),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1)
+    y += 22
+    for item in active:
+        label = (f"{item['table_id']} staff#{item['staff_track_id']} "
+                 f"{item['dwell_s']:.1f}s")
+        cv2.putText(frame, label, (8, y), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.45, (0, 220, 255), 1)
+        y += 20
+    for event in service_monitor.last_confirmed:
+        label = f"CONFIRMED {event['table_id']} staff#{event['meta']['staff_track_id']}"
+        cv2.putText(frame, label, (8, y), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.45, (80, 255, 80), 1)
+        y += 20
+
+
+def emit_worker_heartbeat(source, camera_id: str, fps: float) -> None:
+    """Emit an isolated process-health line; the runner consumes it, not the API."""
+    last_frame = source.last_frame_at
+    payload = {
+        "camera_id": camera_id,
+        "status": ("disconnected" if not source.connected else
+                   "running" if last_frame else "connecting"),
+        "last_frame_at": datetime.fromtimestamp(last_frame, timezone.utc).isoformat().replace("+00:00", "Z") if last_frame else None,
+        "fps": round(float(fps), 2) if fps > 0 else None,
+        "error": source.source_error,
+    }
+    print("[worker-heartbeat]" + json.dumps(payload, separators=(",", ":")), flush=True)
+
+
 # ====================================================================== main loop
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
@@ -609,8 +663,13 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument(
         "--source",
-        required=True,
-        help="video file, rtsp://... URL, or webcam index (0)",
+        default=None,
+        help="video file, rtsp://... URL, or webcam index (0); omit when using --cameras-config",
+    )
+    p.add_argument(
+        "--cameras-config",
+        default=None,
+        help="YAML file defining multiple independent camera workers",
     )
     p.add_argument(
         "--mode",
@@ -673,6 +732,10 @@ def parse_args() -> argparse.Namespace:
         help="tables mode: one table 'T1=x1,y1;x2,y2;x3,y3' (repeat for more)",
     )
     p.add_argument(
+        "--table-ids", action="append", default=None,
+        help="restrict this camera worker to the listed table IDs (repeat for more)",
+    )
+    p.add_argument(
         "--occupy-after",
         type=float,
         default=5.0,
@@ -689,6 +752,25 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=2.0,
         help="tables mode: missed-detection gaps shorter than this (s) are ignored",
+    )
+    p.add_argument(
+        "--service-monitor", dest="service_monitor", action="store_true",
+        help="enable staff-to-occupied-table visit detection",
+    )
+    p.add_argument(
+        "--no-service-monitor", dest="service_monitor", action="store_false",
+        help="disable staff-to-table visit detection",
+    )
+    p.set_defaults(service_monitor=False)
+    p.add_argument("--visit-min-s", type=float, default=2.0,
+                   help="minimum stationary staff dwell before a visit can be confirmed")
+    p.add_argument("--visit-max-s", type=float, default=120.0,
+                   help="maximum duration of one staff-table visit")
+    p.add_argument("--visit-debounce-s", type=float, default=10.0,
+                   help="minimum separation between confirmed visits to the same table")
+    p.add_argument(
+        "--service-event-dispatch", action="store_true",
+        help="explicitly dispatch staff_table_visit through EventSender/Kafka/API; requires backend contract support",
     )
     p.add_argument(
         "--room",
@@ -902,6 +984,15 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.cameras_config:
+        try:
+            from .runner import main as run_camera_config
+        except ImportError:
+            from runner import main as run_camera_config
+        run_camera_config(args.cameras_config)
+        return
+    if not args.source:
+        raise SystemExit("--source is required unless --cameras-config is supplied")
     args.frame_skip = max(1, args.frame_skip)
     explicit_camera_id = args.camera_id
     if args.camera_id is None:
@@ -911,6 +1002,7 @@ def main() -> None:
 
     counter: Optional[ZoneCounter] = None
     monitor: Optional[TableMonitor] = None
+    service_monitor = None
     room: Optional[RoomCounter] = None
     tables: Dict[str, Any] = {}
     calibration = None
@@ -935,6 +1027,12 @@ def main() -> None:
             tables.update(load_tables_file(tables_path))
         for name, poly in args.table or []:
             tables[name] = poly
+        if args.table_ids:
+            requested_ids = set(args.table_ids)
+            missing_ids = requested_ids - set(tables)
+            if missing_ids:
+                raise SystemExit(f"camera {args.camera_id}: unknown table_ids: {sorted(missing_ids)}")
+            tables = {name: poly for name, poly in tables.items() if name in requested_ids}
         if tables:
             monitor = TableMonitor(
                 tables,
@@ -969,6 +1067,12 @@ def main() -> None:
             tables.update(load_tables_file(args.tables_file))
         for name, poly in args.table or []:
             tables[name] = poly
+        if args.table_ids:
+            requested_ids = set(args.table_ids)
+            missing_ids = requested_ids - set(tables)
+            if missing_ids:
+                raise SystemExit(f"camera {args.camera_id}: unknown table_ids: {sorted(missing_ids)}")
+            tables = {name: poly for name, poly in tables.items() if name in requested_ids}
         if not tables:
             raise SystemExit(
                 "--mode tables needs --tables-file tables.json or at least one --table T1=x,y;x,y;x,y"
@@ -1016,6 +1120,29 @@ def main() -> None:
         )
 
         calibration = None
+
+    if args.service_monitor:
+        if monitor is None:
+            raise SystemExit("--service-monitor requires table monitoring (use --mode tables or --mode all with configured tables)")
+        try:
+            from .service import ServiceMonitor
+        except ImportError:
+            from service import ServiceMonitor
+        service_monitor = ServiceMonitor(
+            monitor.polygons,
+            camera_id=monitor.camera_id,
+            visit_min_s=args.visit_min_s,
+            visit_max_s=args.visit_max_s,
+            visit_debounce_s=args.visit_debounce_s,
+        )
+        print(
+            f"[init] service monitor active (min={args.visit_min_s}s, "
+            f"max={args.visit_max_s}s, debounce={args.visit_debounce_s}s)"
+        )
+        if args.service_event_dispatch:
+            print("[warning] staff_table_visit dispatch is enabled; verify backend/Kafka contract support first")
+        else:
+            print("[init] staff_table_visit events are local-only until Data-2 confirms the event contract")
 
     if args.heatmap_space == "plan":
         if not args.plan_id:
@@ -1160,12 +1287,16 @@ def main() -> None:
     idx = -1
     last_ts = None
     calibration_size_checked = False
+    last_heartbeat_at = 0.0
     try:
         while True:
             ok, frame = source.read()
             if not ok:
                 break
             if frame is None:
+                if source.is_stream and time.time() - last_heartbeat_at >= 2.0:
+                    emit_worker_heartbeat(source, args.camera_id, fps_ema)
+                    last_heartbeat_at = time.time()
                 if args.show and (cv2.waitKey(1) & 0xFF) == ord("q"):
                     break
                 continue
@@ -1242,10 +1373,26 @@ def main() -> None:
             elif counter is not None:
                 new_events.extend(counter.update(tracks, frame.shape, frame_idx=idx))
 
+            # Service monitoring runs only after staff classification and table occupancy.
+            service_events = []
+            if service_monitor is not None and monitor is not None:
+                service_events = service_monitor.update(
+                    tracks, monitor.occupied_tables(), frame.shape, ts
+                )
+                new_events.extend(service_events)
+
             # 6. Event generation
             for ev in new_events:
-                sender.send(ev)
                 et = ev.get("event_type", "")
+                if et == "staff_table_visit" and not args.service_event_dispatch:
+                    sender.write_local(ev)
+                    print(
+                        f"[event-local] staff_table_visit table={ev.get('table_id')} "
+                        f"staff={ev.get('meta', {}).get('staff_track_id')} "
+                        f"dwell={ev.get('meta', {}).get('dwell_s')}s (not dispatched; contract pending)"
+                    )
+                    continue
+                sender.send(ev)
                 meta = ev.get("meta") or {}
 
                 if et == "heatmap":
@@ -1283,6 +1430,9 @@ def main() -> None:
             dt = time.time() - t0
             inst = 1.0 / dt if dt > 0 else 0.0
             fps_ema = inst if fps_ema == 0 else 0.9 * fps_ema + 0.1 * inst
+            if time.time() - last_heartbeat_at >= 2.0:
+                emit_worker_heartbeat(source, args.camera_id, fps_ema)
+                last_heartbeat_at = time.time()
 
             if args.show or args.out_video:
                 if args.mode == "all":
@@ -1300,6 +1450,8 @@ def main() -> None:
                         zone=staff_clf.staff_zone,
                         customer_zone=staff_clf.customer_zone,
                     )
+                if service_monitor is not None:
+                    draw_service_overlay(frame, service_monitor, ts)
                 if args.out_video:
                     if writer is None:
                         h, w = frame.shape[:2]

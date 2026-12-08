@@ -1,0 +1,37 @@
+# Example only: replace sources with the real RTSP URLs or camera indices.
+# Enable only cameras that are physically available and configured.
+max_workers: 4
+
+retry:
+  max_attempts: 3
+  backoff_s: 2
+  max_backoff_s: 30
+  poll_interval_s: 1
+
+cameras:
+  - camera_id: entrance
+    source: "0"
+    enabled: false
+    role: counting
+    plan_id: null
+    calibration_path: null
+    table_ids: []
+    cv:
+      frame_skip: 2
+      width: 768
+
+  - camera_id: wide
+    source: "rtsp://user:password@camera-host:554/stream"
+    enabled: false
+    role: tables
+    plan_id: null
+    calibration_path: null
+    table_ids: [T1, T2, T3, T4, T5, T6]
+    tables_file: "tables.json"
+    cv:
+      frame_skip: 2
+      width: 768
+      service_monitor: true
+      visit_min_s: 2
+      visit_max_s: 120
+      visit_debounce_s: 10
