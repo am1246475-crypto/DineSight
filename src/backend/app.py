@@ -20,6 +20,7 @@ from db import (
     get_room_counts,
     get_heatmap_aggregation,
     parse_timestamp,
+    open_pool,
     close_connection,
 )
 from forecasting import generate_occupancy_forecast, evaluate_mae
@@ -118,6 +119,7 @@ async def broadcast_event_data(event_data: dict):
 @app.on_event("startup")
 async def startup_event():
     global _kafka_consumer
+    open_pool()
     loop = asyncio.get_running_loop()
 
     def _sync_broadcast(ev_dict: dict):

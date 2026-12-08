@@ -1,11 +1,11 @@
 from datetime import datetime, timezone, timedelta
 import os
 from pathlib import Path
-import threading
 from contextlib import contextmanager
 
 import psycopg
 from psycopg.types.json import Jsonb
+from psycopg_pool import ConnectionPool
 from dotenv import load_dotenv
 
 
@@ -18,64 +18,44 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL is missing from .env")
 
-_db_lock = threading.Lock()
-_conn = None
+
+_pool = None
 
 
-def _connect():
-    """
-    Open the shared connection in autocommit mode.
+def open_pool():
+    """Initialize the PostgreSQL connection pool."""
+    global _pool
 
-    psycopg3 defaults to autocommit=False, which means any statement
-    (including the SELECT 1 health check below) implicitly opens a
-    transaction. A following ``conn.transaction()`` would then only
-    create a SAVEPOINT and never COMMIT the outer transaction, so every
-    write after the first one stayed invisible until process exit.
-
-    With autocommit=True, ``conn.transaction()`` is the outermost
-    transaction: it issues BEGIN ... COMMIT, while a failed block is
-    rolled back by psycopg. Health-check queries no longer open a
-    transaction, so the transaction context is always explicit.
-    """
-    return psycopg.connect(DATABASE_URL, autocommit=True)
+    if _pool is None:
+        _pool = ConnectionPool(
+            conninfo=DATABASE_URL,
+            min_size=1,
+            max_size=10,
+            timeout=10,
+            kwargs={"autocommit": True},
+            open=False,
+        )
+        _pool.open(wait=True)
 
 
 def close_connection():
-    """Close the shared connection (used on shutdown and by tests)."""
-    global _conn
+    """Close the database connection pool."""
+    global _pool
 
-    with _db_lock:
-        conn = _conn
-        _conn = None
-
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+    if _pool is not None:
+        _pool.close()
+        _pool = None
 
 
 @contextmanager
 def get_connection():
-    global _conn
+    """Get a pooled connection and manage its transaction."""
+    if _pool is None:
+        open_pool()
 
-    with _db_lock:
-        if _conn is None or _conn.closed:
-            _conn = _connect()
-        else:
-            try:
-                # autocommit=True keeps this health check from leaving
-                # an implicit transaction open.
-                _conn.execute("SELECT 1")
-            except Exception:
-                try:
-                    _conn.close()
-                except Exception:
-                    pass
-                _conn = _connect()
-
-        with _conn.transaction():
-            yield _conn
+    with _pool.connection() as conn:
+        with conn.transaction():
+            yield conn
 
 
 def parse_timestamp(value):
