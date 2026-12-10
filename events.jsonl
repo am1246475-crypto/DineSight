@@ -451,3 +451,61 @@
 {"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-05T08:40:47.523Z", "meta": {"customers": 2, "staff": 0, "people": 2}}
 {"camera_id": "wide", "track_id": null, "event_type": "table_free", "table_id": "T3", "timestamp": "2026-12-05T08:40:48.856Z", "meta": {"table_id": "T3", "people": 0, "session_duration_s": 32, "max_people": 2, "started_at": "2026-12-05T08:40:14.690Z", "ended_at": "2026-12-05T08:40:47.190Z"}}
 {"camera_id": "wide", "track_id": null, "event_type": "table_free", "table_id": "T4", "timestamp": "2026-12-05T08:40:48.856Z", "meta": {"table_id": "T4", "people": 0, "session_duration_s": 11, "max_people": 2, "started_at": "2026-12-05T08:40:36.523Z", "ended_at": "2026-12-05T08:40:47.190Z"}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:55:26.482Z", "meta": {"customers": 2, "staff": 0, "people": 2}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_occupied", "table_id": "T1", "timestamp": "2026-12-08T07:55:33.482Z", "meta": {"table_id": "T1", "people": 1}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:55:33.816Z", "meta": {"customers": 3, "staff": 0, "people": 3}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:55:34.816Z", "meta": {"customers": 5, "staff": 0, "people": 5}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:55:36.816Z", "meta": {"customers": 5, "staff": 1, "people": 5}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:55:37.816Z", "meta": {"customers": 4, "staff": 1, "people": 4}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:55:38.482Z", "meta": {"customers": 5, "staff": 1, "people": 5}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:55:39.149Z", "meta": {"customers": 2, "staff": 1, "people": 2}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:55:39.482Z", "meta": {"customers": 3, "staff": 1, "people": 3}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:55:40.816Z", "meta": {"customers": 2, "staff": 2, "people": 2}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_occupied", "table_id": "T3", "timestamp": "2026-12-08T07:55:42.482Z", "meta": {"table_id": "T3", "people": 2}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:55:47.149Z", "meta": {"customers": 3, "staff": 2, "people": 3}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:55:48.149Z", "meta": {"customers": 3, "staff": 1, "people": 3}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:55:54.482Z", "meta": {"customers": 4, "staff": 1, "people": 4}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:55:55.149Z", "meta": {"customers": 6, "staff": 1, "people": 6}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:55:55.816Z", "meta": {"customers": 7, "staff": 1, "people": 7}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_free", "table_id": "T1", "timestamp": "2026-12-08T07:55:56.149Z", "meta": {"table_id": "T1", "people": 0, "session_duration_s": 8, "max_people": 1, "started_at": "2026-12-08T07:55:28.482Z", "ended_at": "2026-12-08T07:55:36.149Z"}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:56:01.149Z", "meta": {"customers": 7, "staff": 0, "people": 7}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:56:01.482Z", "meta": {"customers": 6, "staff": 0, "people": 6}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_occupied", "table_id": "T4", "timestamp": "2026-12-08T07:56:04.149Z", "meta": {"table_id": "T4", "people": 3}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:56:06.482Z", "meta": {"customers": 5, "staff": 0, "people": 5}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:56:06.816Z", "meta": {"customers": 6, "staff": 0, "people": 6}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:56:10.149Z", "meta": {"customers": 0, "staff": 0, "people": 0}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:56:10.482Z", "meta": {"customers": 2, "staff": 0, "people": 2}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_occupied", "table_id": "T1", "timestamp": "2026-12-08T07:56:16.816Z", "meta": {"table_id": "T1", "people": 1}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:56:17.149Z", "meta": {"customers": 2, "staff": 1, "people": 2}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:56:17.816Z", "meta": {"customers": 3, "staff": 1, "people": 3}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:56:18.149Z", "meta": {"customers": 4, "staff": 1, "people": 4}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:56:20.482Z", "meta": {"customers": 5, "staff": 1, "people": 5}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:56:21.149Z", "meta": {"customers": 4, "staff": 1, "people": 4}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:56:22.482Z", "meta": {"customers": 2, "staff": 1, "people": 2}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T07:56:22.816Z", "meta": {"customers": 3, "staff": 1, "people": 3}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_free", "table_id": "T1", "timestamp": "2026-12-08T07:56:23.149Z", "meta": {"table_id": "T1", "people": 0, "session_duration_s": 8, "max_people": 1, "started_at": "2026-12-08T07:56:11.816Z", "ended_at": "2026-12-08T07:56:19.816Z"}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_free", "table_id": "T3", "timestamp": "2026-12-08T07:56:23.149Z", "meta": {"table_id": "T3", "people": 0, "session_duration_s": 46, "max_people": 2, "started_at": "2026-12-08T07:55:37.482Z", "ended_at": "2026-12-08T07:56:23.149Z"}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_free", "table_id": "T4", "timestamp": "2026-12-08T07:56:23.149Z", "meta": {"table_id": "T4", "people": 0, "session_duration_s": 11, "max_people": 3, "started_at": "2026-12-08T07:55:59.149Z", "ended_at": "2026-12-08T07:56:09.816Z"}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T08:17:28.581Z", "meta": {"customers": 2, "staff": 0, "people": 2}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_occupied", "table_id": "T1", "timestamp": "2026-12-08T08:17:35.581Z", "meta": {"table_id": "T1", "people": 1}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T08:17:36.915Z", "meta": {"customers": 3, "staff": 0, "people": 3}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T08:17:37.581Z", "meta": {"customers": 4, "staff": 0, "people": 4}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T08:17:38.248Z", "meta": {"customers": 5, "staff": 0, "people": 5}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T08:17:39.915Z", "meta": {"customers": 4, "staff": 1, "people": 4}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T08:17:41.248Z", "meta": {"customers": 2, "staff": 1, "people": 2}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T08:17:42.581Z", "meta": {"customers": 3, "staff": 1, "people": 3}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T08:17:43.915Z", "meta": {"customers": 2, "staff": 2, "people": 2}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_occupied", "table_id": "T3", "timestamp": "2026-12-08T08:17:44.581Z", "meta": {"table_id": "T3", "people": 2}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T08:17:49.248Z", "meta": {"customers": 3, "staff": 2, "people": 3}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T08:17:50.248Z", "meta": {"customers": 3, "staff": 1, "people": 3}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T08:17:57.248Z", "meta": {"customers": 6, "staff": 1, "people": 6}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_free", "table_id": "T1", "timestamp": "2026-12-08T08:17:58.248Z", "meta": {"table_id": "T1", "people": 0, "session_duration_s": 8, "max_people": 1, "started_at": "2026-12-08T08:17:30.581Z", "ended_at": "2026-12-08T08:17:38.248Z"}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T08:18:02.248Z", "meta": {"customers": 5, "staff": 1, "people": 5}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T08:18:02.915Z", "meta": {"customers": 7, "staff": 1, "people": 7}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T08:18:03.248Z", "meta": {"customers": 7, "staff": 0, "people": 7}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T08:18:03.581Z", "meta": {"customers": 6, "staff": 0, "people": 6}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_occupied", "table_id": "T4", "timestamp": "2026-12-08T08:18:06.248Z", "meta": {"table_id": "T4", "people": 3}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T08:18:08.581Z", "meta": {"customers": 5, "staff": 0, "people": 5}}
+{"camera_id": "wide", "track_id": null, "event_type": "room_count", "timestamp": "2026-12-08T08:18:08.915Z", "meta": {"customers": 6, "staff": 0, "people": 6}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_free", "table_id": "T3", "timestamp": "2026-12-08T08:18:11.915Z", "meta": {"table_id": "T3", "people": 0, "session_duration_s": 32, "max_people": 2, "started_at": "2026-12-08T08:17:39.581Z", "ended_at": "2026-12-08T08:18:11.915Z"}}
+{"camera_id": "wide", "track_id": null, "event_type": "table_free", "table_id": "T4", "timestamp": "2026-12-08T08:18:11.915Z", "meta": {"table_id": "T4", "people": 0, "session_duration_s": 11, "max_people": 3, "started_at": "2026-12-08T08:18:01.248Z", "ended_at": "2026-12-08T08:18:11.915Z"}}

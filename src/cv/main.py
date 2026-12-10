@@ -602,6 +602,54 @@ def draw_all_overlay(
     )
 
 
+def draw_heatmap_overlay(frame, heatmap: HeatmapAggregator) -> None:
+    """Draw live heatmap cells onto the video frame (full-frame in image mode, inset in plan mode)."""
+    h, w = frame.shape[:2]
+    gw, gh = int(heatmap.grid_width), int(heatmap.grid_height)
+    if gw <= 0 or gh <= 0 or not heatmap.cell_visits:
+        return
+
+    grid = np.zeros((gh, gw), dtype=np.float32)
+    for (cx, cy), visits in heatmap.cell_visits.items():
+        if 0 <= cx < gw and 0 <= cy < gh and visits > 0:
+            grid[cy, cx] = float(visits)
+    max_v = float(grid.max())
+    if max_v <= 0:
+        return
+
+    norm = (grid / max_v * 255.0).astype(np.uint8)
+
+    if getattr(heatmap, "space", "image") == "plan":
+        inset_w = min(240, max(120, w // 3))
+        inset_h = max(80, int(round(inset_w * (gh / gw))))
+        if inset_h > h - 40:
+            inset_h = max(80, h - 40)
+            inset_w = max(80, int(round(inset_h * (gw / gh))))
+        x0, y0 = w - inset_w - 10, h - inset_h - 10
+        heat_small = cv2.resize(norm, (inset_w, inset_h), interpolation=cv2.INTER_NEAREST)
+        heat_color = cv2.applyColorMap(heat_small, cv2.COLORMAP_JET)
+        bg = np.full((inset_h, inset_w, 3), 25, dtype=np.uint8)
+        mask = (heat_small > 0)[..., None]
+        panel = np.where(mask, heat_color, bg)
+        cv2.rectangle(frame, (x0 - 2, y0 - 20), (x0 + inset_w + 2, y0 + inset_h + 2), (20, 20, 20), -1)
+        cv2.putText(
+            frame,
+            f"PLAN HEATMAP ({len(heatmap.cell_visits)} cells)",
+            (x0 + 2, y0 - 5),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.42,
+            (255, 255, 255),
+            1,
+        )
+        frame[y0 : y0 + inset_h, x0 : x0 + inset_w] = panel
+    else:
+        heat = cv2.resize(norm, (w, h), interpolation=cv2.INTER_NEAREST)
+        heat_color = cv2.applyColorMap(heat, cv2.COLORMAP_JET)
+        mask = (heat > 0)[..., None]
+        blended = cv2.addWeighted(frame, 0.55, heat_color, 0.45, 0)
+        np.copyto(frame, blended, where=mask)
+
+
 # ====================================================================== main loop
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
@@ -886,6 +934,11 @@ def parse_args() -> argparse.Namespace:
         help="local copy of every event ('' to disable)",
     )
     p.add_argument("--show", action="store_true", help="show a preview window")
+    p.add_argument(
+        "--show-heatmap",
+        action="store_true",
+        help="draw live heatmap overlay on --show / --out-video",
+    )
     p.add_argument(
         "--out-video", default=None, help="save the annotated video (e.g. out.avi)"
     )
@@ -1300,6 +1353,8 @@ def main() -> None:
                         zone=staff_clf.staff_zone,
                         customer_zone=staff_clf.customer_zone,
                     )
+                if args.show_heatmap:
+                    draw_heatmap_overlay(frame, heatmap)
                 if args.out_video:
                     if writer is None:
                         h, w = frame.shape[:2]
