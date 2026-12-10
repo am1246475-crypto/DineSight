@@ -1,4 +1,4 @@
-import type { HeatmapData } from "../types";
+import type { HeatmapData, HeatmapMeta } from "../types";
 import { num, rec } from "./normalize";
 
 export const DEFAULT_GRID = { w: 32, h: 18 } as const;
@@ -22,6 +22,21 @@ function isNoGrid(o: Record<string, unknown>): boolean {
   if (Array.isArray(g)) return num(g[0]) === 0 && num(g[1]) === 0;
   return num(o.grid_w) === 0 && num(o.grid_h) === 0;
 }
+
+const text = (v: unknown) => (typeof v === "string" && v !== "") || typeof v === "number" ? String(v) : undefined;
+
+/** CV-2 metadata. undefined = none sent (old image-space answer); null = unusable (unknown space, or plan space without plan_id). */
+function readMeta(o: Record<string, unknown>): HeatmapMeta | null | undefined {
+  const m = { ...rec(o.meta), ...o };
+  if (m.space == null) return m.plan_id == null ? undefined : null;
+  if (m.space !== "image" && m.space !== "plan") return null;
+  const planId = text(m.plan_id);
+  if (m.space === "plan" && !planId) return null;
+  return { space: m.space, planId, gridCellM: num(m.grid_cell_m), calibrationVersion: text(m.calibration_version), windowS: num(m.window_s) };
+}
+
+/** Snapshots may be summed only if they share space, plan, cell size and calibration. */
+const metaKey = (m?: HeatmapMeta) => JSON.stringify([m?.space ?? "image", m?.planId, m?.gridCellM, m?.calibrationVersion]);
 
 /** [x, y, value] or {x, y, value|count|v}. Zero cells are skipped silently; out-of-range, fractional or negative ones are counted as dropped. */
 export function parseCells(raw: unknown, w: number, h: number): { cells: [number, number, number][]; dropped: number } {
@@ -65,16 +80,21 @@ export function normalizeHeatmap(raw: unknown): HeatmapData | null {
     let grid: { w: number; h: number } | null = null;
     const parts: [number, number, number][][] = [];
     let dropped = 0, windows = 0;
+    let meta: HeatmapMeta | undefined, key: string | undefined;
     for (const s of snaps as unknown[]) {
       const o = rec(s);
       const g = readGrid(o);
       if (!g || (grid && (g.w !== grid.w || g.h !== grid.h))) { dropped++; continue; } // mixed grid sizes can't be summed
+      const m = readMeta(o);
+      // refuse the whole answer: showing only one plan's share would look like the full period
+      if (m === null || (key !== undefined && metaKey(m) !== key)) return null;
+      key = metaKey(m); meta = m;
       grid ??= g;
       const { cells, dropped: d } = parseCells(o.cells ?? rec(o.meta).cells, g.w, g.h);
       parts.push(cells); dropped += d; windows++;
     }
     const g = grid ?? DEFAULT_GRID;
-    return makeHeatmap(g.w, g.h, sumCells(parts, g.w), windows, dropped);
+    return { ...makeHeatmap(g.w, g.h, sumCells(parts, g.w), windows, dropped), ...(meta && { meta }) };
   }
   // the backend answers "nothing recorded" as { grid_w: 0, grid_h: 0, cells: [], snapshots_count: 0 }: that is an empty period, not an error
   if (Array.isArray(top.cells) && top.cells.length === 0 && isNoGrid(top)) return makeHeatmap(DEFAULT_GRID.w, DEFAULT_GRID.h, [], 0, 0);
@@ -83,7 +103,9 @@ export function normalizeHeatmap(raw: unknown): HeatmapData | null {
   const { cells, dropped } = parseCells(top.cells, g.w, g.h);
   // snapshots_count = how many 60 s windows the backend summed (shown as "covered time")
   const windows = Math.max(0, Math.round(num(top.snapshots_count) ?? 0));
-  return makeHeatmap(g.w, g.h, sumCells([cells], g.w), windows, dropped);
+  const meta = readMeta(top);
+  if (meta === null) return null;
+  return { ...makeHeatmap(g.w, g.h, sumCells([cells], g.w), windows, dropped), ...(meta && { meta }) };
 }
 
 // ------------------------------------------------------------------ colours
@@ -124,4 +146,19 @@ export function sliderToRange(anchor: number, spanMin: number, a: number, b: num
   const start = anchor - spanMin * 60_000;
   const at = (u: number) => new Date(start + u * SLIDER_STEP_MIN * 60_000).toISOString();
   return { from: at(lo), to: at(hi) };
+}
+
+// ------------------------------------------------------------------ plan space
+export type PlanOverlay = "ok" | "empty" | "not-plan" | "wrong-plan" | "uncalibrated" | "pending" | "mismatch";
+/**
+ * Whether plan-space cells may be drawn over a floor-plan image. They are drawn only for the plan that was asked for, with calibration metadata,
+ * and when the grid has the picture's proportions (so nothing is stretched). Anything else gets a message instead of a misleading overlay.
+ */
+export function planOverlayStatus(d: HeatmapData | undefined, planId: string, imageRatio: number | undefined, tolerance = 0.03): PlanOverlay {
+  if (!d || !d.cells.length) return "empty";
+  if (d.meta?.space !== "plan") return "not-plan";
+  if (d.meta.planId !== planId) return "wrong-plan";
+  if (!d.meta.calibrationVersion) return "uncalibrated";
+  if (!imageRatio) return "pending";
+  return Math.abs(d.w / d.h / imageRatio - 1) < tolerance ? "ok" : "mismatch";
 }

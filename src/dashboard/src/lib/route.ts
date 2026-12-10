@@ -1,7 +1,7 @@
 import type { Preset } from "../types";
 
-export type Page = "overview" | "camera" | "tables" | "analytics" | "forecast" | "heatmap" | "events" | "status" | "settings";
-export const PAGE_IDS: readonly Page[] = ["overview", "camera", "tables", "analytics", "forecast", "heatmap", "events", "status", "settings"];
+export type Page = "overview" | "camera" | "tables" | "analytics" | "forecast" | "heatmap" | "events" | "alerts" | "reservations" | "status" | "settings";
+export const PAGE_IDS: readonly Page[] = ["overview", "camera", "tables", "analytics", "forecast", "heatmap", "events", "alerts", "reservations", "status", "settings"];
 export const PRESET_IDS: readonly Preset[] = ["today", "24h", "7d", "all"];
 
 /**

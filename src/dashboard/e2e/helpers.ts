@@ -9,7 +9,7 @@ export const API = "http://localhost:8000";
 
 /** A valid grey 16x9 PNG, used as the camera snapshot (16:9 like the real frames). */
 // Buffer comes from Node (Playwright runs this file in Node); read through globalThis so no @types/node is needed
-const PNG = (globalThis as unknown as { Buffer: { from(s: string, enc: string): never } }).Buffer.from("iVBORw0KGgoAAAANSUhEUgAAABAAAAAJCAIAAAC0SDtlAAAAEUlEQVR4nGNoIBEwjGoYFBoAGJ/YAfh07lQAAAAASUVORK5CYII=", "base64");
+export const PNG = (globalThis as unknown as { Buffer: { from(s: string, enc: string): never } }).Buffer.from("iVBORw0KGgoAAAANSUhEUgAAABAAAAAJCAIAAAC0SDtlAAAAEUlEQVR4nGNoIBEwjGoYFBoAGJ/YAfh07lQAAAAASUVORK5CYII=", "base64");
 
 export interface Fixture {
   forecast?: unknown | number;       // body, or an HTTP status to fail with
@@ -18,6 +18,11 @@ export interface Fixture {
   snapshot?: "ok" | number;
   roomHistory?: unknown;
   tablesStatus?: unknown;
+  alerts?: unknown;
+  reservations?: unknown;
+  cameras?: unknown;
+  floorplans?: unknown;
+  planHeatmap?: unknown | number;
 }
 
 export const HOUR = 3600_000;
@@ -32,6 +37,9 @@ export async function mockApi(page: Page, f: Fixture = {}) {
   const reply = (route: Route, v: unknown) =>
     typeof v === "number" ? route.fulfill({ status: v, contentType: "application/json", body: JSON.stringify({ detail: "boom" }) })
       : route.fulfill({ status: 200, contentType: "application/json", headers: { "access-control-allow-origin": "*" }, body: JSON.stringify(v) });
+  // the floor-plan list is a static file of the dashboard itself, and its image is a 16:9 picture
+  await page.route("**/floorplans.json", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(f.floorplans ?? []) }));
+  await page.route("**/hall.png", (route) => route.fulfill({ status: 200, contentType: "image/png", body: PNG }));
   await page.route(`${API}/**`, async (route) => {
     const u = new URL(route.request().url());
     requests.push(u.pathname + u.search);
@@ -39,12 +47,17 @@ export async function mockApi(page: Page, f: Fixture = {}) {
     switch (u.pathname) {
       case "/forecast/occupancy": return reply(route, f.forecast ?? forecastBody(+(u.searchParams.get("hours") ?? 3)));
       case "/tables/wait-estimate": return reply(route, f.waitEstimate ?? { all_busy: false, wait_minutes: 0, confidence: "high", sample_size: 0 });
-      case "/heatmap": return reply(route, f.heatmap ?? { camera_id: u.searchParams.get("camera_id"), grid_w: 32, grid_h: 18, cells: [[3, 3, 5], [10, 8, 20]], snapshots_count: 6 });
+      case "/heatmap": if (u.searchParams.get("space") === "plan") return reply(route, f.planHeatmap ?? { space: "plan", plan_id: "hall", grid_cell_m: 0.5, calibration_version: "v1", grid: [16, 9], window_s: 60, cells: [[2, 2, 4], [8, 4, 9]] });
+        return reply(route, f.heatmap ?? { camera_id: u.searchParams.get("camera_id"), grid_w: 32, grid_h: 18, cells: [[3, 3, 5], [10, 8, 20]], snapshots_count: 6 });
       case "/room-count/history": return reply(route, f.roomHistory ?? [{ id: 1, camera_id: "wide", timestamp: new Date().toISOString(), people: 9, customer_count: 7, staff_count: 2 }]);
       case "/occupancy/current": return reply(route, { current: 9, entered: 30, exited: 21, in_room: 9 });
       case "/tables": return reply(route, []);
       case "/tables/status": return reply(route, f.tablesStatus ?? []);
       case "/events": return reply(route, []);
+      case "/alerts": return reply(route, f.alerts ?? []);
+      case "/reservations": return reply(route, f.reservations ?? []);
+      case "/reservations/availability": return reply(route, { available: true, capacity: 4 });
+      case "/cameras": return reply(route, f.cameras ?? []);
     }
     if (/^\/cameras\/[^/]+\/snapshot$/.test(u.pathname)) {
       return f.snapshot === undefined || f.snapshot === "ok" ? route.fulfill({ status: 200, contentType: "image/png", headers: cors, body: PNG })

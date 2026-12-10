@@ -39,6 +39,8 @@ export interface RuntimeConfig {
   snapshotUrl?: string;
   /** where browser errors are POSTed (leave empty to switch reporting off) */
   errorEndpoint?: string;
+  /** a still photo of the restaurant drawn under the table map (same view/16:9 as the table polygons), e.g. "/restaurant.jpg" */
+  floorImage?: string;
   /** replaces the camera list in src/cameras.ts */
   cameras?: CameraDef[];
 }
@@ -60,6 +62,8 @@ export const config = {
   // Optional processed stream (MJPEG). When empty, the page plays the sample video instead.
   streamUrl: env.VITE_STREAM_URL || undefined,
   videoFile: "/case.mp4",
+  /** optional still photo shown under the table map instead of the live camera (set it in config.json or VITE_FLOOR_IMAGE) */
+  floorImage: env.VITE_FLOOR_IMAGE || "",
   // The list of cameras (and their numbers) lives in src/cameras.ts, or in config.json
   cameras,
 };
@@ -80,6 +84,7 @@ export function applyRuntimeConfig(rc: RuntimeConfig) {
   const tk = str(rc.apiToken); if (tk) config.apiToken = tk;
   if (typeof rc.showDemo === "boolean") config.showDemoControl = rc.showDemo;
   const sn = str(rc.snapshotUrl); if (sn) config.snapshotUrl = sn;
+  const fi = str(rc.floorImage); if (fi) config.floorImage = fi;
   const ee = str(rc.errorEndpoint); if (ee) config.errorEndpoint = ee;
   if (Array.isArray(rc.cameras)) {
     const next = rc.cameras

@@ -142,6 +142,7 @@ export function HeatmapPage() {
 
   const overlay = q.isError && !data ? <ErrorBox title={t("hm.error")} error={q.error} onRetry={() => q.refetch()} busy={q.isFetching} />
     : q.isLoading ? <span className="hm-msg" role="status">{t("hm.loading")}</span>
+    : data?.meta?.space === "plan" ? <span className="hm-msg" role="status">{t("hm.planUnsupported")}</span>
     : data && !data.cells.length ? <span className="hm-msg" role="status">{t("hm.empty")}</span>
     : undefined;
 
@@ -174,7 +175,7 @@ export function HeatmapPage() {
       {q.isError && data && <p className="warn-box" role="alert"><span>{t("hm.stale")}</span><button className="ghost" onClick={() => q.refetch()}>↻</button></p>}
       {!!data?.dropped && <p className="muted">{t("hm.dropped", { n: data.dropped })}</p>}
 
-      <HeatCanvas data={data} src={camId ? getSnapshotUrl(camId) : ""} showGrid={showGrid} opacity={opacity} overlay={overlay}
+      <HeatCanvas data={data?.meta?.space === "plan" ? undefined : data} src={camId ? getSnapshotUrl(camId) : ""} showGrid={showGrid} opacity={opacity} overlay={overlay}
                   dim={q.isPlaceholderData} alt={t("hm.alt", { name: cam ? camLabel(cam, lang) : camId })} />
 
       <div className="hm-legend" aria-hidden="true">

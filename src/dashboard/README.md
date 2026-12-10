@@ -112,3 +112,6 @@ All parsers live in `src/lib/normalize.ts` and `src/lib/heatmap.ts`, accept the 
 - **Replay.** The scrubber under the floor (`hooks/useTableReplay.ts`) rewinds the tables. There is no table-history endpoint, so it remembers what the dashboard saw since it was opened (kept in the browser for up to 6 h). In the demo it starts with 3 h of generated history.
 - **Demo scenario.** Open the page with `?demo=1`, or set `VITE_SHOW_DEMO=true` to show the button in the `More` menu (`?demo=0` turns it off). The choice is saved and overrides `VITE_USE_MOCK`. It plays a 6-minute "day": a lunch rush and a dinner rush (`scenarioLevel` in `api/mock.ts`), so tables fill and empty, the wait estimate appears, and the sentence on top changes.
 - **Presentation mode.** `P` or the `Presentation` button: full screen, overview only, the screen stays awake, the cursor hides when idle, a big clock. `Esc` leaves.
+
+## Floor-plan heatmap
+List your floor plans in `public/floorplans.json` (`[{ "id": "hall", "name": "Hall", "image": "/hall.png" }]`, `id` = the `plan_id` the CV sends). Put the image next to it in `public/`. See `docs/DELIVERY_NEW_FEATURES.md`.

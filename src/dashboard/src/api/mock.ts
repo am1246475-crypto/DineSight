@@ -74,7 +74,7 @@ const ngon = (cx: number, cy: number, r: number, n: number, rot = 0): P[] =>
     return [cx + Math.cos(a) * r * (9 / 16), cy + Math.sin(a) * r] as P; // x radius is smaller: the frame is wider than tall
   });
 
-const MOCK_TABLES: { id: string; name: string; polygon: P[]; seats: number }[] = [
+export const MOCK_TABLES: { id: string; name: string; polygon: P[]; seats: number }[] = [
   { id: "T1", name: "Table 1", polygon: ngon(0.12, 0.2, 0.1, 8), seats: 4 },
   { id: "T2", name: "Table 2", polygon: ngon(0.3, 0.2, 0.1, 8), seats: 4 },
   { id: "T3", name: "Table 3", polygon: rect(0.5, 0.2, 0.15, 0.17), seats: 4 },
