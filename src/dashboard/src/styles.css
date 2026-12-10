@@ -529,3 +529,12 @@ button.demo-on{border-color:var(--busy);color:var(--busy)}
   .rc-stats>div{flex:1 1 40%;min-width:0}
   .sec-head select{max-width:100%}
 }
+/* status chips: one colour per meaning, shared by reservations, alerts and cameras */
+.chip.st-pending,.chip.st-open,.chip.st-cam-stale,.chip.st-cam-unknown{color:var(--warn);border-color:var(--warn)}
+.chip.st-confirmed,.chip.st-acknowledged{color:var(--accent);border-color:var(--accent)}
+.chip.st-arrived,.chip.st-seated,.chip.st-completed,.chip.st-resolved,.chip.st-cam-online{color:var(--enter);border-color:var(--enter)}
+.chip.st-cancelled,.chip.st-no_show,.chip.st-cam-offline,.chip.st-cam-unhealthy{color:var(--bad);border-color:var(--bad)}
+.chip.st-cam-disabled{color:var(--muted);border-color:var(--line)}
+.plan-meta{display:flex;flex-wrap:wrap;gap:6px 14px;margin:8px 0}.plan-stage{position:relative;max-width:100%}.plan-stage img,.plan-stage canvas{display:block;width:100%}.plan-stage canvas{position:absolute;inset:0;height:100%;pointer-events:none}
+@media (max-width:1024px){.sec-head{flex-wrap:wrap}.hm-opts{flex-wrap:wrap}}
+/* reservations + service alerts: see service-pages.css */

@@ -1,3 +1,8 @@
+import { HeatmapModes } from "../components/HeatmapModes";
+import { StaffVisits } from "../components/StaffVisits";
+import { CameraHealth } from "../components/CameraHealth";
+import { ReservationsPage } from "../components/ReservationsPage";
+import { AlertsPage } from "../components/AlertsPage";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { CommandPalette, type Command } from "../components/CommandPalette";
 import { ConnectionBadge, OfflineBanner } from "../components/ConnectionBadge";
@@ -35,12 +40,14 @@ const SettingsPage = lazy(() => import("../pages/SettingsPage"));
 
 function PageView({ page }: { page: Page }) {
   switch (page) {
-    case "camera": return <CameraPage />;
+    case "camera": return <><CameraPage /><CameraHealth /></>;
     case "tables": return <TablesPage />;
     case "analytics": return <AnalyticsPage />;
     case "forecast": return <ForecastRoute />;
-    case "heatmap": return <HeatmapRoute />;
+    case "heatmap": return <HeatmapModes image={<HeatmapRoute />} />;
     case "events": return <EventsPage />;
+    case "alerts": return <><AlertsPage /><StaffVisits /></>;
+    case "reservations": return <ReservationsPage />;
     case "status": return <StatusRoute />;
     case "settings": return <SettingsPage />;
     default: return <OverviewPage />;

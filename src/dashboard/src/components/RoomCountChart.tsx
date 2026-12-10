@@ -1,4 +1,8 @@
 import { useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { getRoomHistory } from "../api/client";
+import { camLabel } from "../cameras";
+import { config } from "../config";
 import { Area, CartesianGrid, ComposedChart, Line, ReferenceDot, ResponsiveContainer, Tooltip, XAxis, YAxis, type TooltipProps } from "recharts";
 import { useNow } from "../hooks/useNow";
 import type { useRoomHistory } from "../hooks/useRoomHistory";
@@ -16,12 +20,15 @@ interface Row { t: number; count?: number; yday?: number }
 
 /** People inside the hall (hall camera) over time, with an optional line for the same time yesterday. Data: GET /room-count/history + WebSocket "room_count". */
 export function RoomCountChart({ query }: { query: ReturnType<typeof useRoomHistory> }) {
-  const { t, locale } = useI18n();
+  const { t, locale, lang } = useI18n();
+  const [camera, setCamera] = useState(""); // "" = the restaurant-wide series the dashboard already loads
+  const camQ = useQuery({ queryKey: ["room-count", "history", camera], queryFn: () => getRoomHistory(camera), enabled: !!camera, refetchInterval: 60_000 });
+  const view = camera ? camQ : query;
   const [range, setRange] = useState<R>("6h");
   const [cmp, setCmp] = useState(false);
   const now = useNow(30_000);
   const span = RANGES.find((r) => r[0] === range)![2];
-  const all = query.data;
+  const all = view.data;
 
   const hm = (x: number) => new Date(x).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
   const hms = (x: number) => new Date(x).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
@@ -65,17 +72,22 @@ export function RoomCountChart({ query }: { query: ReturnType<typeof useRoomHist
       <div className="sec-head">
         <h2><IconPeak /> {t("rc.title")}</h2>
         <div className="sec-r">
+          <select value={camera} onChange={(e) => setCamera(e.target.value)} aria-label={t("occ.camera")}>
+            <option value="">{t("occ.allCams")}</option>
+            {config.cameras.map((c) => <option key={c.id} value={c.id}>{camLabel(c, lang)}</option>)}
+          </select>
           {canCompare && <button className={`chip ${cmp ? "on" : ""}`} aria-pressed={cmp} onClick={() => setCmp(!cmp)}>{t("rc.cmp")}</button>}
           <div className="chips" role="group" aria-label={t("range.label")}>
             {RANGES.map(([k, l]) => <button key={k} className={`chip ${range === k ? "on" : ""}`} aria-pressed={range === k} onClick={() => setRange(k)}>{t(l)}</button>)}
           </div>
         </div>
       </div>
-      {query.isError && !all ? <ErrorBox title={t("rc.loadErr")} error={query.error} onRetry={() => query.refetch()} busy={query.isFetching} />
-        : query.isLoading ? <SkeletonBox height={260} label={t("rc.loading")} />
+      {camera && <p className="muted" role="note">{t("occ.scopeCam", { cam: camLabel(config.cameras.find((c) => c.id === camera) ?? { id: camera, name: camera }, lang) })}</p>}
+      {view.isError && !all ? <ErrorBox title={t("rc.loadErr")} error={view.error} onRetry={() => view.refetch()} busy={view.isFetching} />
+        : view.isLoading ? <SkeletonBox height={260} label={t("rc.loading")} />
         : !pts.length ? <EmptyState title={all?.length ? t("rc.noRange") : t("rc.none")} hint={all?.length ? t("rc.noRangeSub") : t("rc.noneSub")} />
         : <>
-          {query.isError && <p className="warn-box" role="alert"><span>{t("rc.stale")}</span><button className="ghost" onClick={() => query.refetch()}>{t("fl.tryAgain")}</button></p>}
+          {view.isError && <p className="warn-box" role="alert"><span>{t("rc.stale")}</span><button className="ghost" onClick={() => view.refetch()}>{t("fl.tryAgain")}</button></p>}
           {stat && (
             <div className="rc-stats">
               <div><span>{t("rc.latest")}</span><b>{stat.last.count}</b><small>{t("rc.at", { time: hms(stat.last.t) })}</small></div>

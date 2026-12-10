@@ -20,6 +20,8 @@ export function FloorBackdrop({ onUnavailable }: { onUnavailable: () => void }) 
   useEffect(() => { if (config.useMock && !snap) onUnavailable(); }, [snap, onUnavailable]);
 
   if (config.useMock) return snap ? <img className="tmap-bg" src={snap} alt="" /> : null;
+  // a photo chosen by the restaurant wins over the live picture; if the file is missing the plan grid shows instead
+  if (config.floorImage) return <img className="tmap-bg" src={config.floorImage} alt="" onError={onUnavailable} />;
   if (hall?.stream) {
     if (failed) return <div className="tmap-bg off" aria-hidden="true" />;
     const src = `${hall.stream}${hall.stream.includes("?") ? "&" : "?"}t=${attempt}`;

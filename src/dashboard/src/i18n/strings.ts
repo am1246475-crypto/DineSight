@@ -7,6 +7,7 @@ export type Lang = "en" | "ar";
 
 const en = {
   // navigation + header
+  "nav.reservations": "Reservations", "nav.alerts": "Service alerts", "al.status": "Status", "al.type": "Alert type", "al.allTypes": "All types", "al.active": "Active", "al.open": "Open", "al.acknowledged": "Acknowledged", "al.resolved": "Resolved", "al.note": "Inferred service delays, not confirmed order activity.", "al.error": "Could not load alerts", "al.empty": "No alerts match these filters", "al.table": "Table {id}", "al.session": "Session {id}", "al.elapsed": "{n} min elapsed", "al.ack": "Acknowledge", "al.resolve": "Resolve",
   "nav.overview": "Overview", "nav.camera": "Cameras", "nav.analytics": "Analytics", "nav.events": "Events", "nav.status": "System status",
   "hdr.soundOn": "Sound on", "hdr.soundOff": "Sound off", "hdr.present": "Presentation", "hdr.presentExit": "Exit presentation",
   "hdr.csv": "Export CSV", "hdr.pdf": "Shift report (PDF)", "hdr.light": "Light", "hdr.dark": "Dark",
@@ -84,7 +85,7 @@ const en = {
   "hm.title": "Where people spend time", "hm.period": "Period", "hm.span": "Slider covers", "hm.s6": "6 h", "hm.s24": "24 h", "hm.s7d": "7 days",
   "hm.from": "Start of period", "hm.to": "End of period", "hm.grid": "Grid", "hm.opacity": "Opacity",
   "hm.less": "Fewer visits", "hm.more": "More visits", "hm.total": "Total visits", "hm.hot": "Busiest cell", "hm.covered": "Time covered",
-  "hm.empty": "No movement recorded for this camera in the selected period.", "hm.error": "Couldn't load the heatmap", "hm.loading": "Loading heatmap",
+  "hm.empty": "No movement recorded for this camera in the selected period.", "hm.planUnsupported": "Floor-plan heatmap received, but the floor-plan view is not available yet.", "hm.error": "Couldn't load the heatmap", "hm.loading": "Loading heatmap",
   "hm.noSnap": "The camera snapshot isn't available, so the grid is shown without a background.",
   "hm.cell": "Cell {x}, {y}: {v} visits", "hm.hint": "Hover over the map to inspect a cell.", "hm.alt": "Heatmap of movement for {name}",
   "hm.stale": "Could not refresh the heatmap; showing the last data received.", "hm.dropped": "{n} invalid cell(s) were ignored.",
@@ -204,6 +205,7 @@ const en = {
   "rc.yday": "Same time yesterday",
   "rc.cmp": "Compare with yesterday",
   "rc.peakAt": "Peak {n}",
+  "occ.camera": "Camera", "occ.allCams": "All cameras", "occ.scopeCam": "Showing only the {cam} camera, not the whole restaurant.",
   "rf.title": "Recent events",
   "rf.none": "No events yet",
   "rf.noneSub": "Entries and exits show up here as they happen.",
@@ -306,6 +308,7 @@ const en = {
 export type StringKey = keyof typeof en;
 
 const ar: Record<StringKey, string> = {
+  "nav.reservations": "الحجوزات", "nav.alerts": "تنبيهات الخدمة", "al.status": "الحالة", "al.type": "نوع التنبيه", "al.allTypes": "كل الأنواع", "al.active": "النشطة", "al.open": "جديد", "al.acknowledged": "تم الاطلاع", "al.resolved": "تم الحل", "al.note": "تأخيرات خدمة مستنتجة، وليست تأكيدًا لأخذ الطلب من عدمه.", "al.error": "تعذر تحميل التنبيهات", "al.empty": "لا توجد تنبيهات مطابقة", "al.table": "ترابيزة {id}", "al.session": "جلسة {id}", "al.elapsed": "مر {n} دقيقة", "al.ack": "تم الاطلاع", "al.resolve": "حل",
   "nav.overview": "نظرة عامة", "nav.camera": "الكاميرات", "nav.analytics": "التحليلات", "nav.events": "الأحداث", "nav.status": "حالة النظام",
   "hdr.soundOn": "الصوت مفعّل", "hdr.soundOff": "الصوت مغلق", "hdr.present": "وضع العرض", "hdr.presentExit": "إنهاء وضع العرض",
   "hdr.csv": "تصدير CSV", "hdr.pdf": "تقرير الوردية (PDF)", "hdr.light": "فاتح", "hdr.dark": "داكن",
@@ -371,7 +374,7 @@ const ar: Record<StringKey, string> = {
   "hm.title": "فين الناس بتقضي وقتها", "hm.period": "الفترة", "hm.span": "نطاق الشريط", "hm.s6": "6 س", "hm.s24": "24 س", "hm.s7d": "7 أيام",
   "hm.from": "بداية الفترة", "hm.to": "نهاية الفترة", "hm.grid": "الشبكة", "hm.opacity": "الشفافية",
   "hm.less": "زيارات أقل", "hm.more": "زيارات أكتر", "hm.total": "إجمالي الزيارات", "hm.hot": "أزحم خلية", "hm.covered": "الوقت المغطّى",
-  "hm.empty": "مفيش حركة متسجلة للكاميرا دي في الفترة المختارة.", "hm.error": "تعذّر تحميل خريطة الحرارة", "hm.loading": "جاري تحميل خريطة الحرارة",
+  "hm.empty": "مفيش حركة متسجلة للكاميرا دي في الفترة المختارة.", "hm.planUnsupported": "خريطة المخطط وصلت، لكن عرضها على مخطط المطعم غير متاح بعد.", "hm.error": "تعذّر تحميل خريطة الحرارة", "hm.loading": "جاري تحميل خريطة الحرارة",
   "hm.noSnap": "لقطة الكاميرا مش متاحة، فبنعرض الشبكة من غير خلفية.",
   "hm.cell": "الخلية {x}، {y}: {v} زيارة", "hm.hint": "مرّر على الخريطة لفحص أي خلية.", "hm.alt": "خريطة حرارة الحركة لـ {name}",
   "hm.stale": "تعذّر تحديث خريطة الحرارة؛ بنعرض آخر بيانات وصلت.", "hm.dropped": "تم تجاهل {n} خلية غير صالحة.",
@@ -487,6 +490,7 @@ const ar: Record<StringKey, string> = {
   "rc.yday": "نفس الوقت إمبارح",
   "rc.cmp": "قارن بإمبارح",
   "rc.peakAt": "الذروة {n}",
+  "occ.camera": "الكاميرا", "occ.allCams": "كل الكاميرات", "occ.scopeCam": "بيعرض كاميرا {cam} بس، مش المطعم كله.",
   "rf.title": "آخر الأحداث",
   "rf.none": "لا توجد أحداث بعد",
   "rf.noneSub": "الدخول والخروج بيظهروا هنا لحظة حدوثهم.",
