@@ -36,10 +36,8 @@ def test_saved_event_is_visible_from_separate_connection(
     ) == 1
 
     # The shared connection must not be left inside an open transaction.
-    assert (
-        db._conn.info.transaction_status
-        == TransactionStatus.IDLE
-    )
+    with db._pool.connection() as conn:
+        assert conn.info.transaction_status == TransactionStatus.IDLE
 
 
 def test_multiple_events_are_persisted_without_manual_commit(
@@ -145,7 +143,18 @@ def test_failed_write_rolls_back_payload_and_identity(
             "SELECT count(*) FROM processed_kafka_messages",
         ) == 1
 
-    assert (
-        db._conn.info.transaction_status
-        == TransactionStatus.IDLE
-    )
+    with db._pool.connection() as conn:
+        assert conn.info.transaction_status == TransactionStatus.IDLE
+
+
+def test_pool_connection_is_reusable_after_success_and_failure():
+    db.save_event(room_count_event())
+
+    with pytest.raises(psycopg.errors.DivisionByZero):
+        with db.get_connection() as conn:
+            conn.execute("SELECT 1 / 0")
+
+    with db.get_connection() as conn:
+        assert conn.execute("SELECT 1").fetchone() == (1,)
+
+    assert conn.info.transaction_status == TransactionStatus.IDLE

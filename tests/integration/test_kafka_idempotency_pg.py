@@ -172,3 +172,56 @@ def test_failed_persistence_does_not_commit_offset():
 
     assert result["status"] == "error"
     assert fake.committed == []
+
+def test_deadlock_redelivery_saves_once_without_early_commit(
+    other_connection, monkeypatch
+):
+    import db as consumer_db
+
+    consumer = make_consumer()
+    message = FakeMessage(
+        payload(room_count_event()),
+        offset=44,
+    )
+    fake = FakeConsumer(message)
+    consumer._consumer = fake
+
+    original_save_event = consumer_db.save_event
+    attempts = 0
+
+    def fail_once_then_save(event, kafka_identity=None):
+        nonlocal attempts
+        attempts += 1
+
+        if attempts == 1:
+            raise psycopg.errors.DeadlockDetected(
+                "simulated deadlock"
+            )
+
+        return original_save_event(event, kafka_identity)
+
+    monkeypatch.setattr(
+        consumer_db, "save_event", fail_once_then_save
+    )
+
+    first = consumer.poll_and_process(timeout=0)
+
+    assert first["status"] == "error"
+    assert first["permanent"] is False
+    assert fake.committed == []
+
+    second = consumer.poll_and_process(timeout=0)
+
+    assert second["status"] == "saved"
+    assert fake.committed == [(0, 44)]
+    assert attempts == 2
+
+    assert scalar(
+        other_connection,
+        "SELECT count(*) FROM room_counts",
+    ) == 1
+
+    assert scalar(
+        other_connection,
+        "SELECT count(*) FROM processed_kafka_messages",
+    ) == 1

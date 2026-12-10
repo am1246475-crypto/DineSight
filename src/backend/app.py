@@ -20,6 +20,7 @@ from db import (
     get_room_counts,
     get_heatmap_aggregation,
     parse_timestamp,
+    open_pool,
     close_connection,
 )
 from forecasting import generate_occupancy_forecast, evaluate_mae
@@ -118,6 +119,7 @@ async def broadcast_event_data(event_data: dict):
 @app.on_event("startup")
 async def startup_event():
     global _kafka_consumer
+    open_pool()
     loop = asyncio.get_running_loop()
 
     def _sync_broadcast(ev_dict: dict):
@@ -167,6 +169,9 @@ app.add_middleware(
 
 class Event(BaseModel):
     camera_id: str
+    event_uid: Optional[str] = None
+    schema_version: int = Field(default=1, ge=1)
+    camera_role: Optional[str] = None
     track_id: Optional[int] = None
 
     event_type: Literal[
@@ -186,6 +191,12 @@ class Event(BaseModel):
 
         if not self.camera_id.strip():
             raise ValueError("camera_id is required")
+
+        if self.event_uid is not None and not self.event_uid.strip():
+            raise ValueError("event_uid cannot be empty")
+
+        if self.camera_role is not None and not self.camera_role.strip():
+            raise ValueError("camera_role cannot be empty")
 
         if self.event_type in ("table_occupied", "table_free"):
             table_id = self.meta.get("table_id")
