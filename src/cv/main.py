@@ -621,7 +621,7 @@ def draw_all_overlay(
     )
 
 
-<<<<<<< HEAD
+
 def draw_heatmap_overlay(frame, heatmap: HeatmapAggregator) -> None:
     """Draw live heatmap cells onto the video frame (full-frame in image mode, inset in plan mode)."""
     h, w = frame.shape[:2]
@@ -668,7 +668,7 @@ def draw_heatmap_overlay(frame, heatmap: HeatmapAggregator) -> None:
         mask = (heat > 0)[..., None]
         blended = cv2.addWeighted(frame, 0.55, heat_color, 0.45, 0)
         np.copyto(frame, blended, where=mask)
-=======
+
 def draw_service_overlay(frame, service_monitor, ts) -> None:
     """Optional debug-only overlay; it never changes service event decisions."""
     active = service_monitor.active_visits(ts)
@@ -702,7 +702,6 @@ def emit_worker_heartbeat(source, camera_id: str, fps: float) -> None:
         "error": source.source_error,
     }
     print("[worker-heartbeat]" + json.dumps(payload, separators=(",", ":")), flush=True)
->>>>>>> 0a92f49a4000b934cca3736dced4642e346b57da
 
 
 # ====================================================================== main loop
@@ -1504,13 +1503,10 @@ def main() -> None:
                         zone=staff_clf.staff_zone,
                         customer_zone=staff_clf.customer_zone,
                     )
-<<<<<<< HEAD
                 if args.show_heatmap:
                     draw_heatmap_overlay(frame, heatmap)
-=======
                 if service_monitor is not None:
                     draw_service_overlay(frame, service_monitor, ts)
->>>>>>> 0a92f49a4000b934cca3736dced4642e346b57da
                 if args.out_video:
                     if writer is None:
                         h, w = frame.shape[:2]
