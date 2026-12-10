@@ -146,6 +146,277 @@ def _register_kafka_message(cur, kafka_identity):
     return cur.fetchone() is not None
 
 
+def _validate_plan_slug(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("plan slug/id must be a non-empty string")
+
+    slug = value.strip()
+    if len(slug) > 64:
+        raise ValueError("plan slug/id must be at most 64 characters")
+
+    allowed = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")
+    if slug[0] not in allowed or slug[0] in "_.-":
+        raise ValueError("plan slug/id must start with a letter or digit")
+    if any(ch not in allowed for ch in slug):
+        raise ValueError(
+            "plan slug/id may contain letters, digits, '_', '.' and '-'"
+        )
+    return slug
+
+
+def _get_heatmap_metadata(meta):
+    """Validate and normalize optional plan-space heatmap metadata."""
+    space = meta.get("space", "image")
+
+    if space not in ("image", "plan"):
+        raise ValueError("Heatmap space must be 'image' or 'plan'")
+
+    if space == "image":
+        return {
+            "space": "image",
+            "plan_slug": None,
+            "grid_cell_m": None,
+            "calibration_version": None,
+        }
+
+    plan_slug = _validate_plan_slug(
+        meta.get("plan_slug") or meta.get("plan_id")
+    )
+
+    grid_cell_m = meta.get("grid_cell_m")
+    if (
+        isinstance(grid_cell_m, bool)
+        or not isinstance(grid_cell_m, (int, float))
+        or float(grid_cell_m) <= 0
+    ):
+        raise ValueError(
+            "Plan heatmaps require a positive grid_cell_m"
+        )
+
+    calibration_version = meta.get("calibration_version")
+    if (
+        not isinstance(calibration_version, str)
+        or not calibration_version.strip()
+    ):
+        raise ValueError(
+            "Plan heatmaps require a non-empty calibration_version"
+        )
+
+    return {
+        "space": "plan",
+        "plan_slug": plan_slug,
+        "grid_cell_m": float(grid_cell_m),
+        "calibration_version": calibration_version.strip(),
+    }
+
+
+def _ensure_table_exists(cur, table_id, camera_id):
+    """Create a placeholder restaurant table for an event if it is unknown."""
+    cur.execute(
+        """
+        SELECT id
+        FROM restaurant_tables
+        WHERE id = %s
+        FOR UPDATE
+        """,
+        (table_id,),
+    )
+
+    if cur.fetchone() is not None:
+        return
+
+    cur.execute(
+        """
+        INSERT INTO restaurant_tables
+            (
+                id,
+                camera_id,
+                polygon,
+                source,
+                active,
+                updated_at
+            )
+        VALUES (%s, %s, '[]'::jsonb, 'auto_event', TRUE, NOW())
+        ON CONFLICT (id) DO NOTHING
+        """,
+        (table_id, camera_id),
+    )
+
+
+def _validate_staff_visit(meta, track_id, timestamp):
+    """Validate the frozen CV-3 staff_table_visit payload."""
+    table_id = meta.get("table_id")
+    if not isinstance(table_id, str) or not table_id.strip():
+        raise ValueError("staff_table_visit requires meta.table_id")
+    table_id = table_id.strip()
+
+    staff_track_id = meta.get("staff_track_id", track_id)
+    if (
+        isinstance(staff_track_id, bool)
+        or not isinstance(staff_track_id, int)
+        or staff_track_id < 0
+    ):
+        raise ValueError(
+            "staff_table_visit requires a non-negative integer staff_track_id"
+        )
+
+    started_at = meta.get("started_at")
+    if started_at is None:
+        raise ValueError("staff_table_visit requires meta.started_at")
+
+    started_at = parse_timestamp(started_at)
+    ended_at = parse_timestamp(
+        meta.get("ended_at") or timestamp
+    )
+
+    if ended_at < started_at:
+        raise ValueError("ended_at must not be before started_at")
+
+    dwell_s = meta.get("dwell_s")
+    if dwell_s is None:
+        dwell_s = (ended_at - started_at).total_seconds()
+
+    if (
+        isinstance(dwell_s, bool)
+        or not isinstance(dwell_s, (int, float))
+        or float(dwell_s) < 0
+    ):
+        raise ValueError(
+            "staff_table_visit requires a non-negative dwell_s"
+        )
+
+    confidence = meta.get("confidence", 0.5)
+    if (
+        isinstance(confidence, bool)
+        or not isinstance(confidence, (int, float))
+        or not (0 <= float(confidence) <= 1)
+    ):
+        raise ValueError(
+            "staff_table_visit confidence must be between 0 and 1"
+        )
+
+    staff_source = meta.get("staff_source")
+    if staff_source is not None and not isinstance(staff_source, str):
+        raise ValueError("staff_table_visit staff_source must be a string")
+
+    return {
+        "table_id": table_id,
+        "staff_track_id": staff_track_id,
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "dwell_s": float(dwell_s),
+        "confidence": float(confidence),
+        "staff_source": staff_source,
+    }
+
+
+def _insert_staff_visit(
+    cur,
+    event_id,
+    camera_id,
+    staff_track_id,
+    visit,
+    event_uid=None,
+):
+    """Persist a visit and update per-table service state atomically."""
+    _ensure_table_exists(cur, visit["table_id"], camera_id)
+
+    cur.execute(
+        """
+        INSERT INTO staff_table_visits
+            (
+                event_id,
+                event_uid,
+                table_id,
+                staff_track_id,
+                camera_id,
+                started_at,
+                ended_at,
+                dwell_s,
+                confidence,
+                staff_source
+            )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT DO NOTHING
+        RETURNING id
+        """,
+        (
+            event_id,
+            event_uid,
+            visit["table_id"],
+            staff_track_id,
+            camera_id,
+            visit["started_at"],
+            visit["ended_at"],
+            int(round(visit["dwell_s"])),
+            visit["confidence"],
+            visit["staff_source"],
+        ),
+    )
+
+    if cur.fetchone() is None:
+        return False
+
+    cur.execute(
+        """
+        SELECT id
+        FROM table_sessions
+        WHERE table_id = %s
+          AND ended_at IS NULL
+        ORDER BY started_at DESC
+        LIMIT 1
+        """,
+        (visit["table_id"],),
+    )
+
+    session_row = cur.fetchone()
+    session_id = session_row[0] if session_row else None
+
+    # Session-aware counters: a new session restarts the count, and an
+    # out-of-order older visit never increments it twice.
+    cur.execute(
+        """
+        INSERT INTO table_service_state
+            (
+                table_id,
+                session_id,
+                last_staff_visit_at,
+                visit_count,
+                updated_at
+            )
+        VALUES (%s, %s, %s, 1, NOW())
+        ON CONFLICT (table_id)
+        DO UPDATE SET
+            session_id = COALESCE(
+                EXCLUDED.session_id,
+                table_service_state.session_id
+            ),
+            last_staff_visit_at = GREATEST(
+                table_service_state.last_staff_visit_at,
+                EXCLUDED.last_staff_visit_at
+            ),
+            visit_count = CASE
+                WHEN table_service_state.session_id
+                     IS DISTINCT FROM EXCLUDED.session_id
+                    THEN 1
+                WHEN table_service_state.last_staff_visit_at IS NULL
+                     OR EXCLUDED.last_staff_visit_at
+                        > table_service_state.last_staff_visit_at
+                    THEN table_service_state.visit_count + 1
+                ELSE table_service_state.visit_count
+            END,
+            updated_at = NOW()
+        """,
+        (
+            visit["table_id"],
+            session_id,
+            visit["ended_at"],
+        ),
+    )
+
+    return True
+
+
 def _validate_heatmap(meta):
     grid = meta.get("grid")
     cells = meta.get("cells")
@@ -227,6 +498,7 @@ def save_event(event, kafka_identity=None):
         "table_free",
         "room_count",
         "heatmap",
+        "staff_table_visit",
     }
 
     if event_type not in allowed_types:
@@ -254,10 +526,14 @@ def save_event(event, kafka_identity=None):
         people = meta.get("people", customer_count)
         _validate_non_negative_int(people, "people")
 
-    # Validate table event fields.
+    # Validate table event fields. The frozen staff_table_visit payload also
+    # carries meta.table_id and must be part of the event deduplication key.
     table_id = (
         meta.get("table_id")
-        if event_type.startswith("table_")
+        if (
+            event_type.startswith("table_")
+            or event_type == "staff_table_visit"
+        )
         else None
     )
 
@@ -286,6 +562,7 @@ def save_event(event, kafka_identity=None):
     # Validate heatmap data.
     if event_type == "heatmap":
         grid_w, grid_h, cells = _validate_heatmap(meta)
+        heatmap_meta = _get_heatmap_metadata(meta)
 
         window_seconds = meta.get("window_s", 60)
         _validate_non_negative_int(
@@ -306,6 +583,16 @@ def save_event(event, kafka_identity=None):
             window_start = timestamp - timedelta(
                 seconds=window_seconds
             )
+
+    # Validate frozen CV-3 staff visit payload.
+    staff_visit = None
+    if event_type == "staff_table_visit":
+        staff_visit = _validate_staff_visit(
+            meta,
+            track_id,
+            timestamp,
+        )
+        table_id = staff_visit["table_id"]
 
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -355,13 +642,36 @@ def save_event(event, kafka_identity=None):
                         FROM heatmap_snapshots
                         WHERE camera_id = %s
                           AND window_start = %s
+                          AND space = %s
+                          AND COALESCE(plan_slug, '') = COALESCE(%s, '')
                         LIMIT 1
                         """,
-                        (camera_id, window_start),
+                        (
+                            camera_id,
+                            window_start,
+                            heatmap_meta["space"],
+                            heatmap_meta["plan_slug"],
+                        ),
                     )
 
                     if cur.fetchone() is not None:
                         return {"status": "duplicate"}
+
+                if heatmap_meta["space"] == "plan":
+                    cur.execute(
+                        """
+                        SELECT id
+                        FROM floor_plans
+                        WHERE slug = %s
+                        """,
+                        (heatmap_meta["plan_slug"],),
+                    )
+
+                    if cur.fetchone() is None:
+                        raise ValueError(
+                            "Unknown floor plan slug: "
+                            f"{heatmap_meta['plan_slug']}"
+                        )
 
                 cur.execute(
                     """
@@ -371,9 +681,13 @@ def save_event(event, kafka_identity=None):
                             window_start,
                             grid_w,
                             grid_h,
-                            cells
+                            cells,
+                            space,
+                            plan_slug,
+                            grid_cell_m,
+                            calibration_version
                         )
-                    VALUES (%s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         camera_id,
@@ -381,6 +695,10 @@ def save_event(event, kafka_identity=None):
                         grid_w,
                         grid_h,
                         Jsonb(cells),
+                        heatmap_meta["space"],
+                        heatmap_meta["plan_slug"],
+                        heatmap_meta["grid_cell_m"],
+                        heatmap_meta["calibration_version"],
                     ),
                 )
 
@@ -489,6 +807,23 @@ def save_event(event, kafka_identity=None):
 
             if inserted is None:
                 return {"status": "duplicate"}
+
+            # Persist the staff table visit and update table service state.
+            if event_type == "staff_table_visit":
+                _insert_staff_visit(
+                    cur,
+                    event_id=inserted[0],
+                    camera_id=camera_id,
+                    staff_track_id=staff_visit["staff_track_id"],
+                    visit=staff_visit,
+                    event_uid=event_uid,
+                )
+
+                return {
+                    "status": "saved",
+                    "event_type": event_type,
+                    "table_id": table_id,
+                }
 
             # Handle entry and exit events.
             if event_type in ("enter", "exit"):
@@ -820,8 +1155,10 @@ def get_heatmap_snapshots(
     from_date=None,
     to_date=None,
     camera_id=None,
+    space=None,
+    plan_slug=None,
 ):
-    """Retrieve heatmap snapshots for a selected camera and time range."""
+    """Retrieve heatmap snapshots for a camera, period, space and plan."""
 
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -834,11 +1171,17 @@ def get_heatmap_snapshots(
                     grid_w,
                     grid_h,
                     cells,
-                    created_at
+                    created_at,
+                    space,
+                    plan_slug,
+                    grid_cell_m,
+                    calibration_version
                 FROM heatmap_snapshots
                 WHERE (%s::timestamptz IS NULL OR window_start >= %s)
                   AND (%s::timestamptz IS NULL OR window_start <= %s)
                   AND (%s::text IS NULL OR camera_id = %s)
+                  AND (%s::text IS NULL OR space = %s)
+                  AND (%s::text IS NULL OR plan_slug = %s)
                 ORDER BY window_start
                 """,
                 (
@@ -848,6 +1191,10 @@ def get_heatmap_snapshots(
                     to_date,
                     camera_id,
                     camera_id,
+                    space,
+                    space,
+                    plan_slug,
+                    plan_slug,
                 ),
             )
 
@@ -860,39 +1207,146 @@ def get_heatmap_snapshots(
                     "grid_h": row[4],
                     "cells": row[5],
                     "created_at": row[6].isoformat() if row[6] else None,
+                    "space": row[7] or "image",
+                    "plan_slug": row[8],
+                    "grid_cell_m": row[9],
+                    "calibration_version": row[10],
                 }
                 for row in cur.fetchall()
             ]
 
 
+def get_floor_plan_by_slug(slug):
+    """Resolve a textual CV plan identifier to the internal floor-plan row."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, name, slug, width_m, height_m, grid_cell_m
+                FROM floor_plans
+                WHERE slug = %s
+                """,
+                (slug,),
+            )
 
-def get_heatmap_aggregation(from_date, to_date, camera_id=None):
+            row = cur.fetchone()
+
+            if row is None:
+                return None
+
+            return {
+                "id": row[0],
+                "name": row[1],
+                "slug": row[2],
+                "width_m": row[3],
+                "height_m": row[4],
+                "grid_cell_m": row[5],
+            }
+
+
+def _empty_heatmap_aggregation(camera_id, space, plan_slug):
+    resolved_space = space or ("plan" if plan_slug else "image")
+    return {
+        "camera_id": camera_id,
+        "space": resolved_space,
+        "plan_id": plan_slug,
+        "plan_slug": plan_slug,
+        "grid_w": 0,
+        "grid_h": 0,
+        "grid": [0, 0],
+        "grid_cell_m": None,
+        "calibration_version": None,
+        "cells": [],
+        "snapshots_count": 0,
+        "window_start": None,
+        "window_end": None,
+    }
+
+
+def get_heatmap_aggregation(
+    from_date,
+    to_date,
+    camera_id=None,
+    space=None,
+    plan_slug=None,
+):
     """Aggregate heatmap cell visits over a selected time range.
 
-    A camera_id is recommended. If omitted, snapshots from more than one
-    camera are not combined because their grids may represent different views.
+    Image-space snapshots and plan-space snapshots are never mixed. Plan
+    snapshots are additionally grouped by plan slug and grid-cell size so two
+    incompatible floor plans cannot be summed together.
     """
+
+    if plan_slug is not None:
+        plan_slug = _validate_plan_slug(plan_slug)
+        if get_floor_plan_by_slug(plan_slug) is None:
+            raise ValueError(f"Unknown floor plan slug: {plan_slug}")
 
     snapshots = get_heatmap_snapshots(
         from_date=from_date,
         to_date=to_date,
         camera_id=camera_id,
+        space=space,
+        plan_slug=plan_slug,
     )
 
     if not snapshots:
-        return {
-            "camera_id": camera_id,
-            "grid_w": 0,
-            "grid_h": 0,
-            "cells": [],
-            "snapshots_count": 0,
+        return _empty_heatmap_aggregation(
+            camera_id,
+            space,
+            plan_slug,
+        )
+
+    if space is None:
+        spaces = {
+            snapshot.get("space", "image") for snapshot in snapshots
         }
+
+        if len(spaces) > 1:
+            raise ValueError(
+                "space is required to aggregate image-space and "
+                "plan-space heatmaps together"
+            )
+
+        space = snapshots[0].get("space", "image")
 
     camera_ids = {snapshot["camera_id"] for snapshot in snapshots}
     if len(camera_ids) > 1:
         raise ValueError(
             "camera_id is required to aggregate heatmaps from multiple cameras"
         )
+
+    if space == "plan":
+        plan_slugs = {
+            snapshot.get("plan_slug") for snapshot in snapshots
+        }
+
+        if plan_slug is None:
+            if len(plan_slugs) > 1:
+                raise ValueError(
+                    "plan_id is required to aggregate heatmaps "
+                    "from multiple floor plans"
+                )
+
+            plan_slug = snapshots[0].get("plan_slug")
+
+        if plan_slug is None:
+            raise ValueError("Plan heatmap snapshot is missing plan slug")
+
+        snapshots = [
+            snapshot
+            for snapshot in snapshots
+            if snapshot.get("plan_slug") == plan_slug
+        ]
+
+        cell_sizes = {
+            snapshot.get("grid_cell_m") for snapshot in snapshots
+        }
+
+        if len(cell_sizes) > 1:
+            raise ValueError(
+                "Heatmap snapshots must use the same grid_cell_m"
+            )
 
     grid_w = snapshots[0]["grid_w"]
     grid_h = snapshots[0]["grid_h"]
@@ -929,10 +1383,18 @@ def get_heatmap_aggregation(from_date, to_date, camera_id=None):
 
     return {
         "camera_id": snapshots[0]["camera_id"],
+        "space": space,
+        "plan_id": plan_slug,
+        "plan_slug": plan_slug,
         "grid_w": grid_w,
         "grid_h": grid_h,
+        "grid": [grid_w, grid_h],
+        "grid_cell_m": snapshots[0].get("grid_cell_m"),
+        "calibration_version": snapshots[0].get("calibration_version"),
         "cells": cells,
         "snapshots_count": len(snapshots),
+        "window_start": snapshots[0].get("window_start"),
+        "window_end": snapshots[-1].get("window_start"),
     }
 
 

@@ -2,7 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -212,13 +218,64 @@ class CameraRunner:
                 self._report(worker)
 
 
+def post_camera_heartbeat(status: dict) -> None:
+    """Best-effort POST of a worker heartbeat to the Data-2 API.
+
+    Disabled unless ``DINESIGHT_API_URL`` is set. Runs in a daemon thread so a
+    slow or unreachable API never stalls camera supervision.
+    """
+    api_url = os.getenv("DINESIGHT_API_URL", "").rstrip("/")
+    if not api_url:
+        return
+
+    camera_id = status.get("camera_id")
+    if not camera_id:
+        return
+
+    payload = {
+        "status": status.get("status", "unknown"),
+        "last_frame_at": status.get("last_frame_at"),
+        "fps": status.get("fps"),
+        "error": (
+            str(status.get("error"))
+            if status.get("error") is not None
+            else None
+        ),
+    }
+
+    url = (
+        f"{api_url}/cameras/"
+        f"{urllib.parse.quote(str(camera_id), safe='')}/heartbeat"
+    )
+
+    def _send() -> None:
+        request = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=3) as response:
+                response.read()
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            print(f"[runner] camera heartbeat failed for {camera_id}: {exc}")
+
+    threading.Thread(target=_send, daemon=True).start()
+
+
 def main(config_path: str) -> None:
     config = load_camera_config(config_path)
     enabled = [c for c in config["cameras"] if c.get("enabled", True)]
     if not enabled:
         raise SystemExit("camera configuration has no enabled cameras")
     print(f"[runner] starting {len(enabled)} independent camera worker(s)")
-    runner = CameraRunner(config, heartbeat_callback=lambda status: print(f"[camera-health] {status}"))
+
+    def heartbeat_callback(status: dict) -> None:
+        print(f"[camera-health] {status}")
+        post_camera_heartbeat(status)
+
+    runner = CameraRunner(config, heartbeat_callback=heartbeat_callback)
     runner.run_forever()
 
 

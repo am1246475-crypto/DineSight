@@ -25,10 +25,16 @@ from db import (
 )
 from forecasting import generate_occupancy_forecast, evaluate_mae
 from routes.analytics import router as analytics_router
+from routes.alerts import router as alerts_router
+from routes.cameras import router as cameras_router
+from routes.reservations import router as reservations_router
 from kafka.consumer import DineSightKafkaConsumer  # type: ignore
 
 app = FastAPI(title="DineSight API")
 app.include_router(analytics_router)
+app.include_router(reservations_router)
+app.include_router(alerts_router)
+app.include_router(cameras_router)
 
 logger = logging.getLogger("dinesight.api")
 
@@ -98,6 +104,31 @@ async def broadcast_event_data(event_data: dict):
             "table_id": table_id,
             "event_type": event_type,
             "status": current_status,
+        })
+
+    elif event_type == "staff_table_visit":
+        table_id = meta.get("table_id")
+        statuses = get_table_status()
+        current_status = next(
+            (item for item in statuses if item["table_id"] == table_id),
+            None,
+        )
+        await manager.broadcast({
+            "type": "table_service",
+            "event_type": event_type,
+            "table_id": table_id,
+            "status": current_status,
+            "visit": {
+                "staff_track_id": meta.get(
+                    "staff_track_id",
+                    event_data.get("track_id"),
+                ),
+                "started_at": meta.get("started_at"),
+                "ended_at": meta.get("ended_at"),
+                "dwell_s": meta.get("dwell_s"),
+                "confidence": meta.get("confidence"),
+                "staff_source": meta.get("staff_source"),
+            },
         })
 
     elif event_type == "room_count":
@@ -181,6 +212,7 @@ class Event(BaseModel):
         "table_free",
         "room_count",
         "heatmap",
+        "staff_table_visit",
     ]
 
     timestamp: Optional[datetime] = None
@@ -236,6 +268,32 @@ class Event(BaseModel):
                     "table_occupied requires a non-negative integer people"
                 )
 
+        if self.event_type == "staff_table_visit":
+            table_id = self.meta.get("table_id")
+
+            if not isinstance(table_id, str) or not table_id.strip():
+                raise ValueError(
+                    "staff_table_visit requires meta.table_id"
+                )
+
+            staff_track_id = self.meta.get("staff_track_id", self.track_id)
+
+            if type(staff_track_id) is not int or staff_track_id < 0:
+                raise ValueError(
+                    "staff_table_visit requires a non-negative integer "
+                    "staff_track_id"
+                )
+
+            dwell_s = self.meta.get("dwell_s")
+
+            if dwell_s is not None and (
+                isinstance(dwell_s, bool) or not isinstance(dwell_s, (int, float))
+                or dwell_s < 0
+            ):
+                raise ValueError(
+                    "staff_table_visit dwell_s must be a non-negative number"
+                )
+
         return self
 
 
@@ -250,6 +308,14 @@ class HeatmapPayload(BaseModel):
     window_s: int = 60
     window_start: Optional[datetime] = None
     timestamp: Optional[datetime] = None
+
+    # Plan-space metadata. Always optional so image-space heatmaps stay
+    # backward compatible. `plan_id` is the textual floor-plan slug.
+    space: Literal["image", "plan"] = "image"
+    plan_id: Optional[str] = None
+    plan_slug: Optional[str] = None
+    grid_cell_m: Optional[float] = None
+    calibration_version: Optional[str] = None
 
     @model_validator(mode="after")
     def validate_heatmap_payload(self):
@@ -269,6 +335,22 @@ class HeatmapPayload(BaseModel):
             x, y, visits = cell
             if not (0 <= x < grid_w) or not (0 <= y < grid_h) or visits < 0:
                 raise ValueError("cell coordinates out of bounds or negative visits")
+
+        if self.space == "plan":
+            if not (self.plan_id or self.plan_slug):
+                raise ValueError(
+                    "plan heatmaps require plan_id (floor plan slug)"
+                )
+
+            if self.grid_cell_m is None or self.grid_cell_m <= 0:
+                raise ValueError(
+                    "plan heatmaps require a positive grid_cell_m"
+                )
+
+            if not self.calibration_version or not self.calibration_version.strip():
+                raise ValueError(
+                    "plan heatmaps require calibration_version"
+                )
 
         return self
 
@@ -633,14 +715,24 @@ def read_heatmap(
     from_date: Optional[datetime] = Query(default=None, alias="from"),
     to_date: Optional[datetime] = Query(default=None, alias="to"),
     camera_id: Optional[str] = Query(default=None, min_length=1),
+    space: Optional[str] = Query(default=None),
+    plan_id: Optional[str] = Query(default=None, min_length=1),
 ):
     _validate_time_range(from_date, to_date)
+
+    if space is not None and space not in ("image", "plan"):
+        raise HTTPException(
+            status_code=400,
+            detail="space must be 'image' or 'plan'",
+        )
 
     try:
         return get_heatmap_aggregation(
             from_date=from_date,
             to_date=to_date,
             camera_id=camera_id,
+            space=space,
+            plan_slug=plan_id,
         )
 
     except ValueError as e:
@@ -653,16 +745,28 @@ def read_heatmap(
 @app.post("/heatmap")
 def create_heatmap(payload: HeatmapPayload):
     try:
+        meta = {
+            "grid": payload.grid,
+            "window_s": payload.window_s,
+            "cells": payload.cells,
+            "space": payload.space,
+        }
+
+        if payload.space == "plan":
+            meta.update({
+                "plan_id": payload.plan_slug or payload.plan_id,
+                "grid_cell_m": payload.grid_cell_m,
+                "calibration_version": payload.calibration_version,
+            })
+
+        if payload.window_start is not None:
+            meta["window_start"] = payload.window_start.isoformat()
+
         event_data = {
             "camera_id": payload.camera_id,
             "event_type": "heatmap",
             "timestamp": payload.timestamp or payload.window_start,
-            "meta": {
-                "grid": payload.grid,
-                "window_s": payload.window_s,
-                "cells": payload.cells,
-                **({"window_start": payload.window_start.isoformat()} if payload.window_start else {}),
-            },
+            "meta": meta,
         }
         result = save_event(event_data)
         return {"message": "Heatmap processed", **result}

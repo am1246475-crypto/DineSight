@@ -4,18 +4,40 @@ on:
   pull_request:
     paths:
       - "src/backend/**"
-      - "tests/integration/**"
-      - "requirements.txt"
+      - "src/cv/**"
+      - "tests/**"
+      - "requirements*.txt"
       - ".github/workflows/backend.yml"
   push:
     branches: [main]
     paths:
       - "src/backend/**"
-      - "tests/integration/**"
-      - "requirements.txt"
+      - "src/cv/**"
+      - "tests/**"
+      - "requirements*.txt"
       - ".github/workflows/backend.yml"
 
 jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-cv.txt pytest httpx
+
+      - name: Run unit tests (no database)
+        run: |
+          python -m pytest tests -q --ignore=tests/integration
+
   integration-tests:
     runs-on: ubuntu-latest
 
@@ -25,18 +47,19 @@ jobs:
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: dinesight_ci
+          POSTGRES_DB: dinesight_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U postgres -d dinesight_ci"
+          --health-cmd "pg_isready -U postgres -d dinesight_test"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
 
     env:
-      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/dinesight_ci
-      DINESIGHT_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/dinesight_ci
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/dinesight_test
+      TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/dinesight_test
+      DINESIGHT_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/dinesight_test
 
     steps:
       - uses: actions/checkout@v4
@@ -53,10 +76,4 @@ jobs:
 
       - name: Run backend integration tests
         run: |
-          python -m pytest \
-            tests/integration/test_db_transactions_pg.py \
-            tests/integration/test_event_types_pg.py \
-            tests/integration/test_kafka_idempotency_pg.py \
-            tests/integration/test_api_pg.py \
-            tests/integration/test_migrations_pg.py \
-            -q
+          python -m pytest tests/integration -q

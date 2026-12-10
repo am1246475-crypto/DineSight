@@ -405,14 +405,11 @@ class HeatmapAggregator:
             if visits > 0
         ]
 
-        # Preserve the existing image-space metadata.
+        # Public grid convention: [width, height] for every space. Plan mode also
+        # exposes grid_shape=[rows, columns] as optional CV-only metadata.
         meta = {
             "space": self.space,
-            "grid": (
-                [self.grid_height, self.grid_width]
-                if self.space == "plan"
-                else [self.grid_width, self.grid_height]
-            ),
+            "grid": [self.grid_width, self.grid_height],
             "window_s": self.window_seconds,
             "cells": cells,
         }

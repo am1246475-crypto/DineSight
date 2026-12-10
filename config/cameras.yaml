@@ -1,0 +1,61 @@
+# Example only: replace sources with the real RTSP URLs or camera indices.
+# Enable only cameras that are physically available and configured.
+#
+# Two entrypoints use this file:
+#   python src/cv/runner.py --config config/cameras.yaml   # multi-camera runner (one OS process per camera)
+#   python src/cv/main.py --cameras-config config/cameras.yaml
+# `python src/cv/main.py --mode all` remains the single-process demo mode.
+#
+# Camera -> table ownership matrix: every table ID must appear under exactly one
+# enabled table camera. The runner rejects duplicates and requires explicit
+# table_ids when more than one table camera is enabled. Because ownership is
+# per camera, cross-camera ReID/identity is not performed by the runner.
+max_workers: 4
+
+retry:
+  max_attempts: 3
+  backoff_s: 2
+  max_backoff_s: 30
+  poll_interval_s: 1
+
+cameras:
+  - camera_id: entrance
+    source: "0"
+    enabled: false
+    role: counting
+    plan_id: null
+    calibration_path: null
+    table_ids: []
+    cv:
+      frame_skip: 2
+      width: 768
+
+  - camera_id: wide
+    source: "rtsp://user:password@camera-host:554/stream"
+    enabled: false
+    role: tables
+    plan_id: null
+    calibration_path: null
+    # Ownership: wide owns T1..T6. No other enabled camera may list them.
+    table_ids: [T1, T2, T3, T4, T5, T6]
+    tables_file: "tables.json"
+    cv:
+      frame_skip: 2
+      width: 768
+      service_monitor: true
+      visit_min_s: 2
+      visit_max_s: 120
+      visit_debounce_s: 10
+
+  # Plan-space example (disabled). Requires a measured calibration file and a
+  # floor-plan slug that exists in the backend `floor_plans.slug` table.
+  # - camera_id: dining
+  #   source: "rtsp://user:password@camera-host:554/dining"
+  #   enabled: false
+  #   role: tables
+  #   plan_id: demo_restaurant_1
+  #   calibration_path: calibration/dining.json
+  #   table_ids: [T7, T8]
+  #   cv:
+  #     heatmap_space: plan
+  #     service_monitor: true

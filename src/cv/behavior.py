@@ -131,7 +131,7 @@ class BehaviorTracker:
         self._states: Dict[Any, _TrackBehaviorState] = {}
 
     def _prune_track_history(self, st: _TrackBehaviorState, ts: float) -> None:
-        cutoff_main = ts - max(self.window_s, 600.0)
+        cutoff_main = ts - self.window_s
         cutoff_seated = ts - self.seated_window_s
 
         if st.table_visits and st.table_visits[0][0] < cutoff_main:
@@ -289,15 +289,17 @@ class BehaviorTracker:
 
             self._prune_track_history(st, ts)
 
-            # Aggregate sliding-window metrics
-            cutoff_10m = ts - 600.0
-            distinct_tables_10m = len({
-                t_id for v_t, t_id in st.table_visits if v_t >= cutoff_10m
+            # Aggregate sliding-window metrics. The window is fully controlled by
+            # ``window_s`` / ``seated_window_s``; nothing is padded to a fixed
+            # 5- or 10-minute minimum.
+            cutoff_window = ts - self.window_s
+            distinct_tables_window = len({
+                t_id for v_t, t_id in st.table_visits if v_t >= cutoff_window
             })
 
             seated_total = sum(d for _, d, _ in st.seated_samples)
             seated_active = sum(d for _, d, flag in st.seated_samples if flag)
-            seated_ratio_5m = (seated_active / seated_total) if seated_total > 0.0 else 0.0
+            seated_ratio_window = (seated_active / seated_total) if seated_total > 0.0 else 0.0
 
             corridor_total = sum(d for _, d, _ in st.corridor_samples)
             corridor_active = sum(d for _, d, flag in st.corridor_samples if flag)
@@ -311,8 +313,12 @@ class BehaviorTracker:
 
             behavior_info = {
                 "table_visits": len(st.table_visits),
-                "distinct_tables_10m": distinct_tables_10m,
-                "seated_ratio_5m": round(seated_ratio_5m, 3),
+                "distinct_tables_window": distinct_tables_window,
+                "distinct_tables_10m": distinct_tables_window,  # deprecated alias
+                "seated_ratio_window": round(seated_ratio_window, 3),
+                "seated_ratio_5m": round(seated_ratio_window, 3),  # deprecated alias
+                "window_s": self.window_s,
+                "seated_window_s": self.seated_window_s,
                 "seated_s": round(seated_active, 2),
                 "service_zone_entries": len(st.service_entries),
                 "corridor_ratio": round(corridor_ratio, 3),

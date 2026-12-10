@@ -732,6 +732,16 @@ def parse_args() -> argparse.Namespace:
         help="camera_id written in every event (default: entrance, or wide in tables / room mode)",
     )
     p.add_argument(
+        "--entrance-camera-id",
+        default=None,
+        help="mode=all only: camera_id for the entrance counter (default: --camera-id or entrance)",
+    )
+    p.add_argument(
+        "--table-camera-id",
+        default=None,
+        help="mode=all only: camera_id for the room/table camera (default: --camera-id or wide)",
+    )
+    p.add_argument(
         "--heatmap-space",
         choices=["image", "plan"],
         default="image",
@@ -818,7 +828,7 @@ def parse_args() -> argparse.Namespace:
                    help="minimum separation between confirmed visits to the same table")
     p.add_argument(
         "--service-event-dispatch", action="store_true",
-        help="explicitly dispatch staff_table_visit through EventSender/Kafka/API; requires backend contract support",
+        help="dispatch staff_table_visit through EventSender/Kafka/API (Data-2 contract is validated)",
     )
     p.add_argument(
         "--room",
@@ -1061,8 +1071,8 @@ def main() -> None:
     calibration = None
 
     if args.mode == "all":
-        entrance_cam = explicit_camera_id or "entrance"
-        wide_cam = explicit_camera_id or "wide"
+        entrance_cam = args.entrance_camera_id or explicit_camera_id or "entrance"
+        wide_cam = args.table_camera_id or explicit_camera_id or "wide"
 
         counter = ZoneCounter(
             camera_id=entrance_cam,
@@ -1193,9 +1203,9 @@ def main() -> None:
             f"max={args.visit_max_s}s, debounce={args.visit_debounce_s}s)"
         )
         if args.service_event_dispatch:
-            print("[warning] staff_table_visit dispatch is enabled; verify backend/Kafka contract support first")
+            print("[init] staff_table_visit dispatch is enabled (Data-2 persistence active)")
         else:
-            print("[init] staff_table_visit events are local-only until Data-2 confirms the event contract")
+            print("[init] staff_table_visit events are local-only; enable --service-event-dispatch to persist them")
 
     if args.heatmap_space == "plan":
         if not args.plan_id:
@@ -1442,7 +1452,7 @@ def main() -> None:
                     print(
                         f"[event-local] staff_table_visit table={ev.get('table_id')} "
                         f"staff={ev.get('meta', {}).get('staff_track_id')} "
-                        f"dwell={ev.get('meta', {}).get('dwell_s')}s (not dispatched; contract pending)"
+                        f"dwell={ev.get('meta', {}).get('dwell_s')}s (dispatch disabled)"
                     )
                     continue
                 sender.send(ev)

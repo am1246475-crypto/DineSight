@@ -44,7 +44,7 @@ def test_plan_mode_requires_calibration():
         HeatmapAggregator(space="plan")
 
 
-def test_plan_grid_dimensions_use_rows_then_columns():
+def test_plan_grid_dimensions_use_width_then_height():
     heatmap = make_heatmap()
 
     assert heatmap.grid_height == 16
@@ -52,7 +52,8 @@ def test_plan_grid_dimensions_use_rows_then_columns():
 
     event = heatmap.create_event(60)
 
-    assert event["meta"]["grid"] == [16, 24]
+    assert event["meta"]["grid"] == [24, 16]
+    assert event["meta"]["grid_shape"] == [16, 24]
 
 
 def test_plan_grid_uses_ceil_for_partial_cells():
@@ -71,7 +72,7 @@ def test_plan_grid_uses_ceil_for_partial_cells():
     assert heatmap.grid_width == 25
 
     event = heatmap.create_event(60)
-    assert event["meta"]["grid"] == [17, 25]
+    assert event["meta"]["grid"] == [25, 17]
 
 
 def test_plan_projection_maps_point_to_correct_cell():
@@ -174,7 +175,7 @@ def test_plan_event_contains_required_metadata():
     assert meta["space"] == "plan"
     assert meta["plan_id"] == "restaurant_1"
     assert meta["grid_cell_m"] == 0.5
-    assert meta["grid"] == [16, 24]
+    assert meta["grid"] == [24, 16]
     assert meta["window_s"] == 60
     assert isinstance(meta["cells"], list)
     assert meta["invalid_projection_count"] == 0

@@ -63,7 +63,7 @@ def test_waiter_visits_multiple_tables():
 
     assert last is not None
     assert last["table_visits"] >= 3
-    assert last["distinct_tables_10m"] == 3
+    assert last["distinct_tables_window"] == 3
 
 
 def test_seated_customer_stays_at_one_table():
@@ -81,8 +81,8 @@ def test_seated_customer_stays_at_one_table():
         t += 1.0
 
     assert last is not None
-    assert last["distinct_tables_10m"] <= 1
-    assert last["seated_ratio_5m"] >= 0.95
+    assert last["distinct_tables_window"] <= 1
+    assert last["seated_ratio_window"] >= 0.95
     assert last["seated_s"] >= 290.0
 
 
@@ -103,7 +103,7 @@ def test_customer_walking_past_multiple_tables_not_counted():
 
     assert last is not None
     assert last["table_visits"] == 0
-    assert last["distinct_tables_10m"] == 0
+    assert last["distinct_tables_window"] == 0
     assert last["path_length"] > 0.5
 
 
@@ -203,4 +203,94 @@ def test_frame_skipping_and_variable_fps_consistent():
 
     assert dense["table_visits"] == sparse["table_visits"] == 2
     assert dense["service_zone_entries"] == sparse["service_zone_entries"] == 1
-    assert abs(dense["seated_ratio_5m"] - sparse["seated_ratio_5m"]) < 0.15
+    assert abs(dense["seated_ratio_window"] - sparse["seated_ratio_window"]) < 0.15
+
+
+def _run_two_visits_with_long_gap(window_s: float) -> dict:
+    """Deterministic sequence: visit T1, visit T2, then return 190 s later."""
+    tracker = BehaviorTracker(
+        tables=_make_tables(),
+        visit_min_dwell_s=2.0,
+        window_s=window_s,
+        seated_window_s=window_s,
+        forget_after_s=1000.0,
+    )
+    t = 0.0
+    last = None
+    for center in [(0.17, 0.30), (0.47, 0.30)]:
+        for _ in range(4):  # 3 s per table, 1 s steps
+            res = tracker.update(
+                [{"track_id": 8, "bbox": _box_from_center(*center), "conf": 0.9}],
+                FRAME_SHAPE,
+                t,
+            )
+            last = res[0]["behavior"]
+            t += 1.0
+        for _ in range(2):  # step outside so the visit closes
+            res = tracker.update(
+                [{"track_id": 8, "bbox": _box_from_center(0.50, 0.80), "conf": 0.9}],
+                FRAME_SHAPE,
+                t,
+            )
+            last = res[0]["behavior"]
+            t += 1.0
+
+    assert last is not None
+    assert last["table_visits"] == 2
+
+    # Jump far past the short window but stay well inside the long one.
+    res = tracker.update(
+        [{"track_id": 8, "bbox": _box_from_center(0.50, 0.80), "conf": 0.9}],
+        FRAME_SHAPE,
+        t + 190.0,
+    )
+    return res[0]["behavior"]
+
+
+def test_configured_behavior_window_changes_output():
+    short = _run_two_visits_with_long_gap(window_s=120.0)
+    long = _run_two_visits_with_long_gap(window_s=600.0)
+
+    assert short["window_s"] == 120.0
+    assert long["window_s"] == 600.0
+    assert short["distinct_tables_window"] == 0
+    assert long["distinct_tables_window"] == 2
+
+    # Deprecated aliases stay in sync with the configurable fields.
+    assert short["distinct_tables_10m"] == short["distinct_tables_window"]
+    assert long["seated_ratio_5m"] == long["seated_ratio_window"]
+
+
+def test_configured_seated_window_changes_output():
+    def run(seated_window_s: float) -> dict:
+        tracker = BehaviorTracker(
+            tables=_make_tables(),
+            window_s=600.0,
+            seated_window_s=seated_window_s,
+            forget_after_s=1000.0,
+        )
+        t = 0.0
+        last = None
+        for _ in range(21):  # sit 20 s at T1
+            last = tracker.update(
+                [{"track_id": 9, "bbox": _box_from_center(0.17, 0.30), "conf": 0.9}],
+                FRAME_SHAPE,
+                t,
+            )[0]["behavior"]
+            t += 1.0
+        for _ in range(40):  # move away and stay out for 40 s
+            last = tracker.update(
+                [{"track_id": 9, "bbox": _box_from_center(0.50, 0.80), "conf": 0.9}],
+                FRAME_SHAPE,
+                t,
+            )[0]["behavior"]
+            t += 1.0
+        return last
+
+    short = run(seated_window_s=10.0)
+    long = run(seated_window_s=300.0)
+
+    assert short["seated_window_s"] == 10.0
+    assert long["seated_window_s"] == 300.0
+    assert short["seated_s"] < 1.0
+    assert long["seated_s"] >= 19.0

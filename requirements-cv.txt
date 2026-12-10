@@ -1,0 +1,6 @@
+# Computer-vision / runner dependencies.
+# Heavy inference models (ultralytics, torch) are installed separately on the CV
+# workstation and are intentionally NOT required by the unit-test CI job.
+numpy>=1.26,<3
+PyYAML>=6.0,<7
+opencv-python-headless>=4.9,<5

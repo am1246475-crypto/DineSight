@@ -420,8 +420,18 @@ class StaffClassifier:
             return 0.0, False, "unavailable", 0, 0, 0.0, 0
 
         table_visits = int(behavior.get("table_visits", 0))
-        distinct_tables = int(behavior.get("distinct_tables_10m", 0))
-        seated_ratio = float(behavior.get("seated_ratio_5m", 0.0))
+        distinct_tables = int(
+            behavior.get(
+                "distinct_tables_window",
+                behavior.get("distinct_tables_10m", 0),
+            )
+        )
+        seated_ratio = float(
+            behavior.get(
+                "seated_ratio_window",
+                behavior.get("seated_ratio_5m", 0.0),
+            )
+        )
         seated_s = float(behavior.get("seated_s", 0.0))
         service_entries = int(behavior.get("service_zone_entries", 0))
         corridor_ratio = float(behavior.get("corridor_ratio", 0.0))

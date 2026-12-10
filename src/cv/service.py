@@ -4,6 +4,16 @@ A visit is an occupied-table interaction by a track already classified as staff.
 The detector uses bottom-centre foot points and a conservative low-speed test to
 reject ordinary walk-throughs. It does not infer orders, delivery, conversation,
 or cleaning.
+
+Frozen ``staff_table_visit`` payload (see docs/DATA_CONTRACTS.md):
+
+    camera_id, track_id, event_type, timestamp/ts,
+    meta.table_id, meta.staff_track_id, meta.started_at, meta.ended_at,
+    meta.dwell_s, meta.confidence, meta.staff_source
+
+Visits are camera-local: two cameras observing the same physical table may
+independently emit a visit. Cross-camera identity/deduplication is not
+implemented here; Data-2 owns backend acceptance and persistence.
 """
 from __future__ import annotations
 
@@ -105,17 +115,19 @@ class ServiceMonitor:
         dwell = max(0.0, (ended - candidate.started).total_seconds())
         confidence = (candidate.confidence_sum / candidate.confidence_n
                       if candidate.confidence_n else 0.5)
+        ended_iso = format_ts(ended)
         return {
             "camera_id": candidate.camera_id,
             "track_id": int(candidate.track_id) if str(candidate.track_id).isdigit() else None,
             "event_type": "staff_table_visit",
             "table_id": candidate.table_id,
-            "timestamp": format_ts(ended),
+            "timestamp": ended_iso,
+            "ts": ended_iso,
             "meta": {
                 "table_id": candidate.table_id,
                 "staff_track_id": candidate.track_id,
                 "started_at": format_ts(candidate.started),
-                "ended_at": format_ts(ended),
+                "ended_at": ended_iso,
                 "dwell_s": round(dwell, 3),
                 "confidence": round(confidence, 3),
                 "staff_source": candidate.staff_source,

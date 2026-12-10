@@ -19,10 +19,6 @@ mock_db.parse_timestamp.side_effect = lambda v: (
     else (v if v.tzinfo else v.replace(tzinfo=timezone.utc))
 )
 sys.modules["db"] = mock_db
-sys.modules["routes"] = MagicMock()
-sys.modules["routes.analytics"] = MagicMock()
-from fastapi import APIRouter
-sys.modules["routes.analytics"].router = APIRouter()
 sys.modules["kafka"] = MagicMock()
 sys.modules["kafka.consumer"] = MagicMock()
 
@@ -182,8 +178,10 @@ def test_forecast_mae_rejects_invalid_test_ratio():
 def test_heatmap_get_filtering(monkeypatch):
     called = {}
 
-    def fake_agg(from_date=None, to_date=None, camera_id=None):
+    def fake_agg(from_date=None, to_date=None, camera_id=None, space=None, plan_slug=None):
         called["camera_id"] = camera_id
+        called["space"] = space
+        called["plan_slug"] = plan_slug
         return {
             "camera_id": camera_id or "hall",
             "grid_w": 32,
@@ -196,6 +194,8 @@ def test_heatmap_get_filtering(monkeypatch):
     res = client.get("/heatmap?from=2026-12-01T00:00:00Z&to=2026-12-01T12:00:00Z&camera_id=hall")
     assert res.status_code == 200
     assert called["camera_id"] == "hall"
+    assert called["space"] is None
+    assert called["plan_slug"] is None
     assert res.json()["cells"] == [[1, 2, 5]]
 
 
