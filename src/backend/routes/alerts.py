@@ -47,6 +47,16 @@ def _internal(context: str, exc: Exception) -> HTTPException:
     return HTTPException(status_code=500, detail="Internal server error")
 
 
+async def _broadcast_alert(alert) -> None:
+    """Publish after commit; a WebSocket failure must not fail the API call."""
+    try:
+        from app import manager  # late import avoids a circular import
+
+        await manager.broadcast({"type": "alert", **alert})
+    except Exception:
+        logger.warning("alert WebSocket broadcast failed", exc_info=True)
+
+
 @router.get("")
 def read_alerts(
     status: Optional[str] = None,
@@ -71,13 +81,11 @@ def read_alerts(
 
 @router.post("/evaluate")
 async def evaluate_alerts_route(payload: Optional[EvaluateRequest] = None):
-    from app import manager  # late import avoids a circular import
-
     try:
         result = evaluate_alerts((payload or EvaluateRequest()).now)
 
         for alert in result.get("created", []):
-            await manager.broadcast({"type": "alert", **alert})
+            await _broadcast_alert(alert)
 
         return result
     except ValueError as exc:
@@ -102,9 +110,11 @@ def read_alert(alert_id: int):
 
 
 @router.post("/{alert_id}/acknowledge")
-def acknowledge_alert_route(alert_id: int):
+async def acknowledge_alert_route(alert_id: int):
     try:
-        return acknowledge_alert(alert_id)
+        alert = acknowledge_alert(alert_id)
+        await _broadcast_alert(alert)
+        return alert
     except AlertNotFound as exc:
         raise _not_found(exc) from exc
     except AlertStateError as exc:
@@ -114,9 +124,11 @@ def acknowledge_alert_route(alert_id: int):
 
 
 @router.post("/{alert_id}/resolve")
-def resolve_alert_route(alert_id: int):
+async def resolve_alert_route(alert_id: int):
     try:
-        return resolve_alert(alert_id)
+        alert = resolve_alert(alert_id)
+        await _broadcast_alert(alert)
+        return alert
     except AlertNotFound as exc:
         raise _not_found(exc) from exc
     except AlertStateError as exc:

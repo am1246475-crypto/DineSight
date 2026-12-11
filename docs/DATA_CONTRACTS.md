@@ -26,6 +26,16 @@ grid_width  = ceil(plan_width_m  / grid_cell_m)
 grid_height = ceil(plan_height_m / grid_cell_m)
 ```
 
+### Synthetic plan data (test only)
+
+Synthetic calibration reuses the same numeric fields and adds explicit labels.
+If `meta.units == "synthetic_u"` (and `meta.synthetic` is `true`), the numeric
+`grid_cell_m`/plan dimensions are **abstract synthetic units, not metres**. The
+`grid_cell_m` key is retained only for backend compatibility. Synthetic
+`calibration_version` values always start with `synthetic-`. Synthetic data must
+never be used for real-world spatial analysis. See
+`docs/SYNTHETIC_CALIBRATION.md`.
+
 ## 2. CV heatmap event
 
 ```json
@@ -109,6 +119,39 @@ Semantics (important):
 - CV dispatches visits only with `--service-event-dispatch`; without it the CV
   writes them to its local JSONL file.
 
+## 3.1 Behavior feature dictionary — frozen for `staff.py`
+
+`BehaviorTracker.update()` attaches `behavior` to each track dictionary. The
+classifier reads `behavior` when behavior analysis is enabled. If it is disabled
+or unavailable, `staff.py` returns the neutral result
+`(0.0, False, "unavailable", ...)`; no field below is required to exist.
+
+| field | type | unit | meaning | window | missing default |
+| --- | --- | --- | --- | --- | --- |
+| `table_visits` | int | count | closed table visits | `window_s` | `0` |
+| `distinct_tables_window` | int | count | distinct tables visited | `window_s` | `0` |
+| `distinct_tables_10m` | int | count | deprecated alias of `distinct_tables_window` | `window_s` | `0` |
+| `seated_ratio_window` | float 0..1 | ratio | fraction of sampled time seated | `seated_window_s` | `0.0` |
+| `seated_ratio_5m` | float 0..1 | ratio | deprecated alias of `seated_ratio_window` | `seated_window_s` | `0.0` |
+| `window_s` | float | seconds | active main window | — | constructor value |
+| `seated_window_s` | float | seconds | active seated window | — | constructor value |
+| `seated_s` | float | seconds | time seated | `seated_window_s` | `0.0` |
+| `service_zone_entries` | int | count | confirmed service-zone entries | `window_s` | `0` |
+| `corridor_ratio` | float 0..1 | ratio | fraction of sampled time in a service corridor | `window_s` | `0.0` |
+| `table_approach_events` | int | count | table-approach events | `window_s` | `0` |
+| `path_length` | float | normalized frame units | accumulated foot-point path length | `window_s` | `0.0` |
+| `customer_zone_ratio` | float 0..1 | ratio | fraction of sampled time in a customer zone | `window_s` | `0.0` |
+| `observed_s` | float | seconds | time since this track was first observed | state lifetime | `0.0` |
+
+Notes:
+
+- Defaults are `window_s=600`, `seated_window_s=300`. Both are configurable and
+  are **not** padded to fixed 5-/10-minute minimums.
+- `distinct_tables_10m` and `seated_ratio_5m` are kept only for backward
+  compatibility; new code must read the `_window` names.
+- Behavior evidence is **camera-local**. Tracks are per camera; there is no
+  cross-camera identity merge or behavior aggregation.
+
 ## 4. Reservations
 
 Statuses: `pending`, `confirmed`, `arrived`, `seated`, `completed`,
@@ -187,7 +230,13 @@ Existing dashboard message types are unchanged:
 Additive types (safe for the current dashboard to ignore):
 
 - `table_service`: staff visit metadata for a table
-- `alert`: newly created service alert
+- `alert`: a created or state-changed (`acknowledged`/`resolved`) service alert; alert fields are at the top level
+- `reservation`: `action` (`created|updated|cancelled`) and the reservation row
+- `camera_health`: the updated camera object
+- `heatmap`: saved heatmap metadata (`space`, `plan_id`, `grid`, `window_start`, `cells_count`)
+
+All additive messages are published only after the database transaction that
+produced them has committed. Duplicate saved events are not re-broadcast.
 
 ## 8. Configuration
 

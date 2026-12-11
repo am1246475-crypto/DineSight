@@ -66,6 +66,20 @@ def _internal(context: str, exc: Exception) -> HTTPException:
     return HTTPException(status_code=500, detail="Internal server error")
 
 
+async def _broadcast_reservation(action: str, reservation) -> None:
+    """Publish after commit; a WebSocket failure must not fail the API call."""
+    try:
+        from app import manager  # late import avoids a circular import
+
+        await manager.broadcast({
+            "type": "reservation",
+            "action": action,
+            "reservation": reservation,
+        })
+    except Exception:
+        logger.warning("reservation WebSocket broadcast failed", exc_info=True)
+
+
 @router.get("")
 def read_reservations(
     from_date: Optional[datetime] = Query(default=None, alias="from"),
@@ -95,9 +109,13 @@ def read_reservations(
 
 
 @router.post("", status_code=201)
-def create_reservation_route(payload: ReservationCreate):
+async def create_reservation_route(payload: ReservationCreate):
     try:
-        return create_reservation(payload.model_dump(exclude_none=True))
+        reservation = create_reservation(
+            payload.model_dump(exclude_none=True)
+        )
+        await _broadcast_reservation("created", reservation)
+        return reservation
     except ReservationConflict as exc:
         raise _conflict(exc) from exc
     except ReservationValidationError as exc:
@@ -139,12 +157,14 @@ def read_reservation(reservation_id: int):
 
 
 @router.patch("/{reservation_id}")
-def update_reservation_route(reservation_id: int, payload: ReservationUpdate):
+async def update_reservation_route(reservation_id: int, payload: ReservationUpdate):
     try:
         changes = payload.model_dump(exclude_unset=True)
         if not changes:
             raise ReservationValidationError("No fields to update")
-        return update_reservation(reservation_id, changes)
+        reservation = update_reservation(reservation_id, changes)
+        await _broadcast_reservation("updated", reservation)
+        return reservation
     except ReservationNotFound as exc:
         raise _not_found(exc) from exc
     except ReservationConflict as exc:
@@ -156,9 +176,11 @@ def update_reservation_route(reservation_id: int, payload: ReservationUpdate):
 
 
 @router.post("/{reservation_id}/cancel")
-def cancel_reservation_route(reservation_id: int):
+async def cancel_reservation_route(reservation_id: int):
     try:
-        return cancel_reservation(reservation_id)
+        reservation = cancel_reservation(reservation_id)
+        await _broadcast_reservation("cancelled", reservation)
+        return reservation
     except ReservationNotFound as exc:
         raise _not_found(exc) from exc
     except ReservationConflict as exc:

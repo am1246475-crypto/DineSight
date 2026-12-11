@@ -131,6 +131,19 @@ async def broadcast_event_data(event_data: dict):
             },
         })
 
+    elif event_type == "heatmap":
+        space = meta.get("space", "image")
+        await manager.broadcast({
+            "type": "heatmap",
+            "camera_id": event_data.get("camera_id"),
+            "space": space,
+            "plan_id": meta.get("plan_slug") or meta.get("plan_id"),
+            "grid": meta.get("grid"),
+            "window_s": meta.get("window_s"),
+            "window_start": meta.get("window_start"),
+            "cells_count": len(meta.get("cells") or []),
+        })
+
     elif event_type == "room_count":
         camera_id = event_data.get("camera_id")
         room_counts = get_room_counts(camera_id=camera_id)
@@ -743,7 +756,7 @@ def read_heatmap(
 
 
 @app.post("/heatmap")
-def create_heatmap(payload: HeatmapPayload):
+async def create_heatmap(payload: HeatmapPayload):
     try:
         meta = {
             "grid": payload.grid,
@@ -769,6 +782,11 @@ def create_heatmap(payload: HeatmapPayload):
             "meta": meta,
         }
         result = save_event(event_data)
+
+        # Broadcast only after the transaction committed and only for new rows.
+        if result.get("status") == "saved":
+            await broadcast_event_data(event_data)
+
         return {"message": "Heatmap processed", **result}
 
     except ValueError as e:

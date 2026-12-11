@@ -59,3 +59,18 @@ cameras:
   #   cv:
   #     heatmap_space: plan
   #     service_monitor: true
+
+  # SYNTHETIC plan-space example (test only, disabled). Generate the file with
+  # `python tools/synthetic_calibration_demo.py --output calibration/synthetic_wide.json`.
+  # Coordinates are synthetic units, not metres. Never enable this in production
+  # and never treat synthetic_demo_plan as a measured floor plan.
+  # - camera_id: wide
+  #   source: "cv3_demo/tables_demo.avi"
+  #   enabled: false
+  #   role: tables
+  #   plan_id: synthetic_demo_plan
+  #   calibration_path: calibration/synthetic_wide.json
+  #   table_ids: [T1, T2, T3, T4, T5, T6]
+  #   cv:
+  #     heatmap_space: plan
+  #     width: 640

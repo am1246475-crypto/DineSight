@@ -1,17 +1,20 @@
 # Data-2 integration delivery report
 
-Date: 2026-12-10
+Date: 2026-12-11
 Scope: CV integration blockers, migration 006, backend event processing,
 heatmap persistence, reservations, service alerts, camera health/snapshots,
 WebSocket contracts, CI, and end-to-end verification.
 
-No commit was created; all changes are in the working tree for review.
+The implementation is in commit `79c0590`; frontend PR #12 is merged as
+`fea328b`. Follow-up changes (heatmap/reservation/camera/alert WebSocket
+broadcasts, the demo floor-plan seed helper, WebSocket tests, and docs) are in
+the working tree pending commit authorization.
 
 ## Phase results
 
 | Phase | Result |
 | --- | --- |
-| 0. Repository / Git audit | Branch `main`, HEAD `5d4a603`, clean start, no unresolved conflicts |
+| 0. Repository / Git audit | Branch `main`, start HEAD `5d4a603`; current HEAD `fea328b`, no unresolved conflicts |
 | CV-1 configurable windows | `src/cv/behavior.py` no longer pads windows to 600 s |
 | CV-2 `[width,height]` grid | Plan/image heatmaps serialize `[w,h]`; CV tests updated |
 | CV-3 payload freeze + camera config | Frozen visit payload, `config/cameras.yaml`, `--entrance-camera-id` / `--table-camera-id` |
@@ -21,9 +24,9 @@ No commit was created; all changes are in the working tree for review.
 | Reservations | Create/list/get/patch/cancel/availability APIs + state machine + 409 conflicts |
 | Service alerts | Rule evaluation, dedupe, acknowledge/resolve, session-close auto-resolve |
 | Camera health/snapshot | Heartbeat ingestion, inventory/health API, existing-file snapshot endpoint |
-| WebSocket | Existing messages unchanged; additive `table_service` and `alert` |
+| WebSocket | Existing messages unchanged; additive `table_service`, `alert`, `reservation`, `camera_health`, `heatmap` |
 | CI | Unit job (backend + CV) and PostgreSQL integration job |
-| E2E / docs | Real PostgreSQL + Kafka verification; contracts and handoff docs |
+| E2E / docs | Real PostgreSQL + Kafka verification; dashboard Playwright suite; contracts and handoff docs |
 
 ## CV fixes
 
@@ -132,28 +135,73 @@ Changed endpoints:
 - `GET /heatmap` accepts `space` and `plan_id`.
 
 WebSocket `/ws/live` keeps `occupancy`, `room_count`, `table`, `forecast` and
-adds `table_service` and `alert`.
+adds `table_service`, `alert`, `reservation`, `camera_health`, and `heatmap`.
+All additive messages are sent only after the database transaction commits;
+duplicate saved events are not re-broadcast.
+
+The merged dashboard (PR #12) consumes the following shapes, which the backend
+matches:
+
+- `table_service`: `{type, event_type: "staff_table_visit", table_id, status, visit}`.
+- `alert`: `{type: "alert", ...alert row}` (alert fields at the top level).
+- `reservation`: `{type, action: created|updated|cancelled, reservation}`.
+- `camera_health`: `{type, camera}`.
+- `heatmap`: `{type, camera_id, space, plan_id, grid, window_s, window_start, cells_count}`.
+
+`reservation`, `camera_health`, and `heatmap` are additive messages that the
+current dashboard ignores safely; it refetches those resources after a
+reconnect.
 
 ## Verification evidence
 
-All commands were run locally on 2026-12-10.
+All commands were run locally on 2026-12-11 against disposable infrastructure
+(`dinesight_test` PostgreSQL on `127.0.0.1:55432`, local Kafka on `9092`).
 
 ```bash
-# Unit + integration, disposable PostgreSQL at 127.0.0.1:55432/dinesight_test
+# Full suite: unit + integration, disposable PostgreSQL, local Kafka
 TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:55432/dinesight_test \
-  .venv/bin/python -m pytest tests -q
-# 265 passed, 1 skipped
-```
-
-The single skip is `test_kafka_broker_pg.py` without `KAFKA_TEST_BOOTSTRAP`.
-With the local broker (`127.0.0.1:9092`) it passes:
-
-```bash
 KAFKA_TEST_BOOTSTRAP=127.0.0.1:9092 \
-TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:55432/dinesight_test \
-  .venv/bin/python -m pytest tests/integration/test_kafka_broker_pg.py -q
-# 1 passed
+  .venv/bin/python -m pytest tests -q
+# 275 passed, 0 skipped
 ```
+
+Without database/Kafka environment variables the suite degrades explicitly:
+
+```bash
+.venv/bin/python -m pytest tests -q
+# 214 passed, 61 skipped
+```
+
+The 61 skips are the PostgreSQL integration tests; without
+`KAFKA_TEST_BOOTSTRAP` the broker test also skips with an explicit reason.
+Unit-only run (integration excluded, unreachable database):
+
+```bash
+DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:1/dinesight_test \
+  .venv/bin/python -m pytest tests -q --ignore=tests/integration
+# 214 passed
+```
+
+Integration-only run:
+
+```bash
+TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:55432/dinesight_test \
+KAFKA_TEST_BOOTSTRAP=127.0.0.1:9092 \
+  .venv/bin/python -m pytest tests/integration -q
+# 61 passed
+```
+
+Dashboard Playwright suite (mocked API, no backend or camera required):
+
+```bash
+cd src/dashboard && npx playwright test
+# 36 passed
+```
+
+The suite covers reservations, alerts, cameras, image and plan heatmaps,
+forecast, occupancy, wait estimate, navigation, and settings. It exercises the
+dashboard's real fetch → normalize → render path against payloads matching the
+backend contracts above. It does not replace a live-backend browser test.
 
 Migration runner on a freshly recreated `dinesight_test`:
 
@@ -162,6 +210,10 @@ DINESIGHT_TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:55432/dines
   .venv/bin/python src/backend/migrate.py
 # Applied: 001 ... 006
 ```
+
+Migration 006 is also re-applied by an integration test to prove it is
+repeatable, and the reservation-event trigger is tested from both the legacy
+and canonical column sets.
 
 Confirmed columns after migration:
 
@@ -173,10 +225,26 @@ floor_plans.slug
 
 Focused new-test counts:
 
-- `tests/test_data2_validation.py` — 13 unit tests
-- `tests/test_data2_api.py` — 14 HTTP contract tests
+- `tests/test_data2_validation.py` — 12 unit tests
+- `tests/test_data2_api.py` — 16 HTTP contract tests
+- `tests/test_data2_ws.py` — 3 WebSocket publisher tests
 - `tests/test_data2_contract.py` — 2 CV→backend contract tests
-- `tests/integration/test_data2_pg.py` — 12 real-PostgreSQL tests
+- `tests/integration/test_data2_pg.py` — 13 real-PostgreSQL tests
+- `tests/integration/test_migrations_pg.py` — includes 2 migration-006
+  repeatability/dual-write tests
+
+A demo floor plan can be seeded into the disposable database only:
+
+```bash
+DINESIGHT_TEST_DATABASE_URL=postgresql://.../dinesight_test \
+  .venv/bin/python src/backend/seed_demo_floor_plan.py \
+  --slug demo_restaurant_1 --name "Demo Restaurant" \
+  --width-m 24 --height-m 16 --grid-cell-m 0.5
+```
+
+The helper validates all input before opening a connection, refuses any database
+whose name is not `dinesight_test`, and refuses to overwrite an existing slug
+unless `--update` is passed.
 
 ## Limitations and dependencies
 
@@ -195,8 +263,9 @@ Focused new-test counts:
    without `seats` accept any party size.
 6. **CV visit dispatch remains opt-in** (`--service-event-dispatch`). Existing
    deployments keep local-only behavior until the flag is enabled.
-7. **No commit.** The user has not authorized a commit; all work is staged in
-   the working tree only.
+7. **Uncommitted follow-ups.** The core implementation is in `79c0590`; the
+   remaining WebSocket broadcasts, seed helper, tests, and docs are uncommitted.
+   No further commit, push, or merge was performed without authorization.
 
 ## Deviation / incident disclosure
 

@@ -1,9 +1,14 @@
 from datetime import datetime, timezone, timedelta
+from pathlib import Path
 from uuid import uuid4
 
 import psycopg
 import pytest
 from psycopg.types.json import Jsonb
+
+MIGRATIONS_DIR = (
+    Path(__file__).resolve().parents[2] / "src" / "backend" / "migrations"
+)
 
 
 @pytest.fixture
@@ -347,3 +352,110 @@ def test_concurrent_reservations_cannot_double_book(
 
     assert results.count("saved") == 1
     assert results.count("rejected") == 1
+
+
+def test_migration_006_is_repeatable_and_creates_expected_objects(
+    other_connection,
+):
+    migration = MIGRATIONS_DIR / "006_data2_integration.sql"
+
+    # Re-applying the additive migration must be safe (upgrade / retry path).
+    other_connection.execute(migration.read_text(encoding="utf-8"))
+
+    with other_connection.cursor() as cur:
+        cur.execute(
+            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_name = 'heatmap_snapshots'
+            """
+        )
+        heatmap_columns = {row[0] for row in cur.fetchall()}
+
+        cur.execute(
+            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_name = 'floor_plans' AND column_name = 'slug'
+            """
+        )
+        assert cur.fetchone() is not None
+
+        cur.execute(
+            """
+            SELECT conname
+            FROM pg_constraint
+            WHERE conrelid = 'reservations'::regclass
+            """
+        )
+        constraints = {row[0] for row in cur.fetchall()}
+
+        cur.execute(
+            """
+            SELECT tgname
+            FROM pg_trigger
+            WHERE tgrelid = 'reservation_events'::regclass
+              AND NOT tgisinternal
+            """
+        )
+        triggers = {row[0] for row in cur.fetchall()}
+
+    assert {
+        "space",
+        "plan_slug",
+        "grid_cell_m",
+        "calibration_version",
+    } <= heatmap_columns
+    assert "reservations_status_check" in constraints
+    assert "reservations_no_active_overlap" in constraints
+    assert "trg_reservation_events_dual_write" in triggers
+
+
+def test_migration_006_dual_writes_legacy_and_canonical_fields(
+    other_connection, feature_table
+):
+    start = datetime(2026, 12, 11, 12, tzinfo=timezone.utc)
+    add_reservation(other_connection, feature_table, start, start + timedelta(hours=1))
+    reservation_id = other_connection.execute(
+        "SELECT id FROM reservations WHERE table_id = %s",
+        (feature_table,),
+    ).fetchone()[0]
+
+    # Legacy-only writer.
+    other_connection.execute(
+        """
+        INSERT INTO reservation_events
+            (reservation_id, action, old_data, new_data)
+        VALUES (%s, 'updated', %s, %s)
+        """,
+        (reservation_id, Jsonb({"old": 1}), Jsonb({"new": 2})),
+    )
+
+    # Canonical-only writer.
+    other_connection.execute(
+        """
+        INSERT INTO reservation_events
+            (reservation_id, event_type, old_value, new_value)
+        VALUES (%s, 'cancelled', %s, %s)
+        """,
+        (reservation_id, Jsonb({"old": 3}), Jsonb({"new": 4})),
+    )
+
+    with other_connection.cursor() as cur:
+        cur.execute(
+            """
+            SELECT event_type, action, old_value, new_value
+            FROM reservation_events
+            WHERE reservation_id = %s
+            ORDER BY id
+            """,
+            (reservation_id,),
+        )
+        rows = cur.fetchall()
+
+    assert rows[0][:2] == ("updated", "updated")
+    assert rows[0][2] == {"old": 1}
+    assert rows[0][3] == {"new": 2}
+    assert rows[1][:2] == ("cancelled", "cancelled")
+    assert rows[1][2] == {"old": 3}
+    assert rows[1][3] == {"new": 4}

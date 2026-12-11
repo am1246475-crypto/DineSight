@@ -2,6 +2,7 @@ from datetime import datetime, timezone, timedelta
 from math import ceil
 from typing import Any, Dict, List, Optional, Tuple
 
+import cv2
 import numpy as np
 
 try:
@@ -136,8 +137,11 @@ class HeatmapAggregator:
         Uses the original normalized 32x18 grid.
 
     Plan mode:
-        Projects camera foot-points into restaurant coordinates
-        measured in meters, then maps them into a meter-based grid.
+        Projects camera foot-points into floor-plan coordinates, then maps
+        them into a grid. Real calibrations use metres; synthetic calibrations
+        use abstract synthetic units and add ``units``/``synthetic`` metadata
+        to the event. The legacy ``grid_cell_m`` event key is retained for
+        backend compatibility.
     """
 
     def __init__(
@@ -175,6 +179,8 @@ class HeatmapAggregator:
             self.plan_width_m = None
             self.plan_height_m = None
             self.calibration_version = None
+            self.calibration_units = None
+            self.calibration_is_synthetic = False
 
         else:
             if calibration is None:
@@ -183,8 +189,6 @@ class HeatmapAggregator:
             required_attributes = (
                 "camera_id",
                 "plan_id",
-                "plan_size_m",
-                "grid_cell_m",
                 "H",
             )
 
@@ -193,6 +197,22 @@ class HeatmapAggregator:
                     raise ValueError(
                         f"Calibration is missing required field: {attribute}"
                     )
+
+            # Real calibrations expose plan_size_m/grid_cell_m. Synthetic
+            # calibrations expose plan_size/grid_cell in synthetic units. Both
+            # are accepted; the event keeps the legacy grid_cell_m key.
+            plan_size = getattr(calibration, "plan_size", None)
+            if plan_size is None:
+                plan_size = getattr(calibration, "plan_size_m", None)
+
+            grid_cell = getattr(calibration, "grid_cell", None)
+            if grid_cell is None:
+                grid_cell = getattr(calibration, "grid_cell_m", None)
+
+            if plan_size is None or grid_cell is None:
+                raise ValueError(
+                    "Calibration is missing plan size or grid cell size"
+                )
 
             self.calibration_version = getattr(
                 calibration,
@@ -215,9 +235,14 @@ class HeatmapAggregator:
 
             self.plan_id = calibration.plan_id
 
-            self.plan_width_m = float(calibration.plan_size_m[0])
-            self.plan_height_m = float(calibration.plan_size_m[1])
-            self.grid_cell_m = float(calibration.grid_cell_m)
+            self.plan_width_m = float(plan_size[0])
+            self.plan_height_m = float(plan_size[1])
+            self.grid_cell_m = float(grid_cell)
+
+            self.calibration_units = getattr(calibration, "units", None)
+            self.calibration_is_synthetic = bool(
+                getattr(calibration, "synthetic", False)
+            )
 
             if (
                 not np.isfinite(self.plan_width_m)
@@ -437,6 +462,12 @@ class HeatmapAggregator:
                 }
             )
 
+            # Additive labels only; real-world events keep their existing shape.
+            if self.calibration_units:
+                meta["units"] = self.calibration_units
+            if self.calibration_is_synthetic:
+                meta["synthetic"] = True
+
         final_timestamp = event_timestamp if event_timestamp is not None else timestamp
 
         return {
@@ -477,6 +508,320 @@ class HeatmapAggregator:
         self.window_start = timestamp
 
         return event
+
+
+_COLORMAPS = {
+    "jet": cv2.COLORMAP_JET,
+    "turbo": cv2.COLORMAP_TURBO,
+    "inferno": cv2.COLORMAP_INFERNO,
+    "magma": cv2.COLORMAP_MAGMA,
+    "plasma": cv2.COLORMAP_PLASMA,
+    "rainbow": cv2.COLORMAP_RAINBOW,
+}
+
+
+class CameraViewDensityHeatmap:
+    """Smooth foot-traffic heatmap rendered directly on camera pixels.
+
+    This is deliberately separate from :class:`HeatmapAggregator`:
+
+    * ``HeatmapAggregator`` produces the public grid/event contract.
+    * ``CameraViewDensityHeatmap`` produces a visual ``float32`` density map
+      in camera-image coordinates and never touches floor-plan coordinates.
+
+    Each tracked person contributes a Gaussian stamp at the bottom-centre of
+    their bounding box. Density decays exponentially with time so a stationary
+    detection reaches a bounded equilibrium instead of accumulating forever.
+    """
+
+    def __init__(
+        self,
+        sigma: float = 14.0,
+        footpoint_radius: int = 28,
+        opacity: float = 0.55,
+        decay_per_second: float = 0.02,
+        min_confidence: float = 0.35,
+        blur_sigma: float = 10.0,
+        colormap: str = "jet",
+        normalization_percentile: float = 99.5,
+        display_threshold: float = 0.03,
+    ):
+        if sigma <= 0:
+            raise ValueError("sigma must be positive")
+        if footpoint_radius < 1:
+            raise ValueError("footpoint_radius must be at least 1")
+        if not 0.0 <= opacity <= 1.0:
+            raise ValueError("opacity must be between 0 and 1")
+        if decay_per_second < 0:
+            raise ValueError("decay_per_second cannot be negative")
+        if not 0.0 <= min_confidence <= 1.0:
+            raise ValueError("min_confidence must be between 0 and 1")
+        if blur_sigma < 0:
+            raise ValueError("blur_sigma cannot be negative")
+        if colormap not in _COLORMAPS:
+            raise ValueError(
+                f"Unknown colormap {colormap!r}; choose one of "
+                f"{sorted(_COLORMAPS)}"
+            )
+        if not 0.0 < normalization_percentile <= 100.0:
+            raise ValueError("normalization_percentile must be in (0, 100]")
+        if not 0.0 <= display_threshold < 1.0:
+            raise ValueError("display_threshold must be in [0, 1)")
+
+        self.sigma = float(sigma)
+        self.footpoint_radius = int(footpoint_radius)
+        self.opacity = float(opacity)
+        self.decay_per_second = float(decay_per_second)
+        self.min_confidence = float(min_confidence)
+        self.blur_sigma = float(blur_sigma)
+        self.colormap = colormap
+        self.normalization_percentile = float(normalization_percentile)
+        self.display_threshold = float(display_threshold)
+
+        self._density: Optional[np.ndarray] = None
+        self._shape: Optional[Tuple[int, int]] = None
+        self._last_timestamp: Optional[float] = None
+        self._kernel_cache: Dict[Tuple[int, float], np.ndarray] = {}
+
+        self.samples = 0
+        self.skipped_low_confidence = 0
+        self.skipped_invalid = 0
+
+    @property
+    def density(self) -> Optional[np.ndarray]:
+        """Read-only view of the accumulated pixel-space density map."""
+        return None if self._density is None else self._density
+
+    @property
+    def shape(self) -> Optional[Tuple[int, int]]:
+        return self._shape
+
+    def reset(
+        self,
+        frame_width: Optional[int] = None,
+        frame_height: Optional[int] = None,
+    ) -> None:
+        """Clear density and, optionally, seed the frame dimensions."""
+        if frame_width is not None and frame_height is not None:
+            self._ensure_density(int(frame_height), int(frame_width))
+        else:
+            self._density = None
+            self._shape = None
+        self._last_timestamp = None
+        self.samples = 0
+        self.skipped_low_confidence = 0
+        self.skipped_invalid = 0
+
+    def _ensure_density(self, frame_height: int, frame_width: int) -> None:
+        if frame_width <= 0 or frame_height <= 0:
+            raise ValueError("Frame dimensions must be positive")
+
+        shape = (int(frame_height), int(frame_width))
+        if self._density is None or self._shape != shape:
+            # A source-resolution change starts a fresh coordinate system.
+            self._density = np.zeros(shape, dtype=np.float32)
+            self._shape = shape
+            self._last_timestamp = None
+            self.samples = 0
+            self.skipped_low_confidence = 0
+            self.skipped_invalid = 0
+
+    def _kernel(self) -> np.ndarray:
+        key = (self.footpoint_radius, self.sigma)
+        cached = self._kernel_cache.get(key)
+        if cached is not None:
+            return cached
+
+        radius = self.footpoint_radius
+        coords = np.arange(-radius, radius + 1, dtype=np.float32)
+        xx, yy = np.meshgrid(coords, coords)
+        kernel = np.exp(-(xx * xx + yy * yy) / (2.0 * self.sigma * self.sigma))
+        total = float(kernel.sum())
+        if total > 0:
+            kernel /= total
+        kernel = kernel.astype(np.float32)
+        self._kernel_cache[key] = kernel
+        return kernel
+
+    def _decay(self, timestamp: Optional[float]) -> None:
+        if self._density is None:
+            return
+        if timestamp is None or not np.isfinite(timestamp):
+            return
+
+        now = float(timestamp)
+        if self._last_timestamp is not None and self.decay_per_second > 0:
+            elapsed = now - self._last_timestamp
+            if elapsed > 0:
+                self._density *= np.float32(
+                    np.exp(-self.decay_per_second * elapsed)
+                )
+        self._last_timestamp = now
+
+    def _stamp(self, x: int, y: int) -> None:
+        if self._density is None:
+            return
+
+        kernel = self._kernel()
+        radius = self.footpoint_radius
+        height, width = self._shape
+
+        x0 = max(0, x - radius)
+        x1 = min(width, x + radius + 1)
+        y0 = max(0, y - radius)
+        y1 = min(height, y + radius + 1)
+
+        kx0 = x0 - (x - radius)
+        kx1 = kx0 + (x1 - x0)
+        ky0 = y0 - (y - radius)
+        ky1 = ky0 + (y1 - y0)
+
+        self._density[y0:y1, x0:x1] += kernel[ky0:ky1, kx0:kx1]
+
+    def update_tracks(
+        self,
+        tracks: List[Dict[str, Any]],
+        frame_width: int,
+        frame_height: int,
+        timestamp: Optional[float] = None,
+    ) -> None:
+        """Accumulate Gaussian footpoint samples from tracked people."""
+        self._ensure_density(frame_height, frame_width)
+        self._decay(timestamp)
+
+        for track in tracks:
+            bbox = track.get("bbox")
+            if bbox is None:
+                continue
+            if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+                self.skipped_invalid += 1
+                continue
+
+            confidence = track.get("conf", track.get("confidence", 1.0))
+            try:
+                confidence = float(confidence)
+            except (TypeError, ValueError):
+                self.skipped_invalid += 1
+                continue
+
+            if not np.isfinite(confidence):
+                self.skipped_invalid += 1
+                continue
+            if confidence < self.min_confidence:
+                self.skipped_low_confidence += 1
+                continue
+
+            try:
+                foot_x, foot_y = HeatmapAggregator.get_foot_point(list(bbox))
+            except (TypeError, ValueError):
+                self.skipped_invalid += 1
+                continue
+
+            if not (np.isfinite(foot_x) and np.isfinite(foot_y)):
+                self.skipped_invalid += 1
+                continue
+
+            x = int(round(foot_x))
+            y = int(round(foot_y))
+            x = max(0, min(x, frame_width - 1))
+            y = max(0, min(y, frame_height - 1))
+
+            self._stamp(x, y)
+            self.samples += 1
+
+    def normalized_density(
+        self,
+        blur_sigma: Optional[float] = None,
+    ) -> np.ndarray:
+        """Return a robustly normalised, blurred density map in ``[0, 1]``."""
+        if self._density is None:
+            return np.zeros((1, 1), dtype=np.float32)
+
+        sigma = self.blur_sigma if blur_sigma is None else float(blur_sigma)
+        if sigma < 0:
+            raise ValueError("blur_sigma cannot be negative")
+
+        density = self._density
+        if sigma > 0:
+            density = cv2.GaussianBlur(density, (0, 0), sigmaX=sigma)
+
+        peak = float(density.max())
+        if peak <= 0:
+            return np.zeros_like(density, dtype=np.float32)
+
+        positive = density[density > 0]
+        level = float(
+            np.percentile(positive, self.normalization_percentile)
+        ) if positive.size else peak
+        # Prevent a single extreme outlier from making everything else vanish.
+        level = max(level, peak * 0.35)
+        if level <= 0:
+            return np.zeros_like(density, dtype=np.float32)
+
+        normalized = np.clip(density / level, 0.0, 1.0)
+
+        threshold = self.display_threshold
+        if threshold > 0:
+            normalized = np.clip(
+                (normalized - threshold) / (1.0 - threshold),
+                0.0,
+                1.0,
+            )
+
+        return normalized.astype(np.float32)
+
+    def colorized(
+        self,
+        normalized: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        """Return a BGR heatmap image for the current density."""
+        if normalized is None:
+            normalized = self.normalized_density()
+        color_index = np.clip(normalized * 255.0, 0, 255).astype(np.uint8)
+        return cv2.applyColorMap(color_index, _COLORMAPS[self.colormap])
+
+    def apply(
+        self,
+        frame: np.ndarray,
+        opacity: Optional[float] = None,
+        blur_sigma: Optional[float] = None,
+        colormap: Optional[str] = None,
+    ) -> np.ndarray:
+        """Alpha-blend the smooth heatmap onto ``frame`` in place."""
+        if not isinstance(frame, np.ndarray) or frame.ndim != 3:
+            raise ValueError("frame must be a BGR image")
+
+        height, width = frame.shape[:2]
+        if self._density is None or self._shape != (height, width):
+            return frame
+
+        normalized = self.normalized_density(blur_sigma=blur_sigma)
+        if float(normalized.max()) <= 0:
+            return frame
+
+        color_name = self.colormap if colormap is None else colormap
+        if color_name not in _COLORMAPS:
+            raise ValueError(f"Unknown colormap {color_name!r}")
+
+        alpha_value = self.opacity if opacity is None else float(opacity)
+        if not 0.0 <= alpha_value <= 1.0:
+            raise ValueError("opacity must be between 0 and 1")
+
+        color_index = np.clip(normalized * 255.0, 0, 255).astype(np.uint8)
+        heat = cv2.applyColorMap(color_index, _COLORMAPS[color_name])
+
+        alpha = (alpha_value * normalized)[..., None]
+        blended = (
+            frame.astype(np.float32) * (1.0 - alpha)
+            + heat.astype(np.float32) * alpha
+        )
+        np.copyto(frame, np.clip(blended, 0, 255).astype(np.uint8))
+        return frame
+
+    def render(self, frame: np.ndarray, **kwargs: Any) -> np.ndarray:
+        """Return a blended copy, leaving the input frame untouched."""
+        output = frame.copy()
+        return self.apply(output, **kwargs)
 
 
 def run_selftest() -> None:

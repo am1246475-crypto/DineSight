@@ -313,8 +313,14 @@ def save_calibration(calibration: Calibration, path: str) -> None:
         json.dump(data, file, indent=4)
 
 
-def load_calibration(path: str) -> Calibration:
-    """Load and validate a calibration JSON file."""
+def load_calibration(path: str) -> Any:
+    """Load and validate a calibration JSON file.
+
+    Real-world calibrations use the metre-based schema below. If the file is
+    marked ``synthetic: true`` it is delegated to
+    :mod:`src.cv.synthetic_calibration` and returned as a
+    ``SyntheticCalibration`` (synthetic units, never metres).
+    """
 
     input_path = Path(path)
 
@@ -323,6 +329,18 @@ def load_calibration(path: str) -> Calibration:
 
     if not isinstance(data, dict):
         raise ValueError("Calibration JSON must contain an object")
+
+    if data.get("synthetic") is True:
+        try:
+            from .synthetic_calibration import (
+                load_synthetic_calibration_payload,
+            )
+        except ImportError:  # direct import from src/cv
+            from synthetic_calibration import (  # type: ignore
+                load_synthetic_calibration_payload,
+            )
+
+        return load_synthetic_calibration_payload(data, input_path)
 
     required_fields = [
         "schema_version",

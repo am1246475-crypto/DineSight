@@ -86,6 +86,7 @@ try:
     from .tables import TableMonitor, load_tables_file, parse_table
     from .tracking import Tracker
     from .heatmap import HeatmapAggregator
+    from .heatmap import CameraViewDensityHeatmap
     from .calibration import load_calibration
 
 except ImportError:
@@ -108,6 +109,7 @@ except ImportError:
     from tables import TableMonitor, load_tables_file, parse_table
     from tracking import Tracker
     from heatmap import HeatmapAggregator
+    from heatmap import CameraViewDensityHeatmap
     from calibration import load_calibration
 
 
@@ -1030,6 +1032,53 @@ def parse_args() -> argparse.Namespace:
         "--show-heatmap",
         action="store_true",
         help="draw live heatmap overlay on --show / --out-video",
+    )
+    p.add_argument(
+        "--heatmap-sigma",
+        type=float,
+        default=14.0,
+        help="Gaussian sigma (pixels) used for each footpoint sample",
+    )
+    p.add_argument(
+        "--heatmap-footpoint-radius",
+        type=int,
+        default=28,
+        help="pixel radius of the Gaussian footprint around each footpoint",
+    )
+    p.add_argument(
+        "--heatmap-blur-sigma",
+        type=float,
+        default=10.0,
+        help="Gaussian blur sigma applied to the accumulated density map",
+    )
+    p.add_argument(
+        "--heatmap-opacity",
+        type=float,
+        default=0.55,
+        help="heatmap alpha blend strength (0..1)",
+    )
+    p.add_argument(
+        "--heatmap-decay",
+        type=float,
+        default=0.02,
+        help="exponential density decay per second (0 disables decay)",
+    )
+    p.add_argument(
+        "--heatmap-min-confidence",
+        type=float,
+        default=0.35,
+        help="ignore tracks below this confidence in the camera-view heatmap",
+    )
+    p.add_argument(
+        "--heatmap-colormap",
+        default="jet",
+        choices=["jet", "turbo", "inferno", "magma", "plasma", "rainbow"],
+        help="OpenCV colormap used for the camera-view heatmap",
+    )
+    p.add_argument(
+        "--heatmap-snapshot",
+        default=None,
+        help="save a JPG snapshot of the final camera-view heatmap overlay",
     )
     p.add_argument(
         "--out-video", default=None, help="save the annotated video (e.g. out.avi)"

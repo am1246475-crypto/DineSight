@@ -21,6 +21,10 @@ jobs:
   unit-tests:
     runs-on: ubuntu-latest
 
+    env:
+      # Parsed at import time by db.py; no connection is opened by unit tests.
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/dinesight_test
+
     steps:
       - uses: actions/checkout@v4
 

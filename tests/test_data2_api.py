@@ -61,8 +61,31 @@ def _reservation():
     }
 
 
+def _alert():
+    return {
+        "id": 4,
+        "table_id": "T1",
+        "session_id": 3,
+        "alert_type": "greeting_delay",
+        "status": "open",
+        "created_at": "2026-12-01T10:00:00+00:00",
+        "acknowledged_at": None,
+        "resolved_at": None,
+        "metadata": None,
+    }
+
+
 def test_create_reservation_returns_201(reservation_client, monkeypatch):
     seen = {}
+    sent = []
+
+    import app as backend_app
+
+    class FakeManager:
+        async def broadcast(self, data):
+            sent.append(data)
+
+    monkeypatch.setattr(backend_app, "manager", FakeManager())
 
     def fake_create(payload):
         seen.update(payload)
@@ -83,6 +106,11 @@ def test_create_reservation_returns_201(reservation_client, monkeypatch):
     assert res.status_code == 201
     assert seen["table_id"] == "T1"
     assert res.json()["status"] == "confirmed"
+    assert sent == [{
+        "type": "reservation",
+        "action": "created",
+        "reservation": _reservation(),
+    }]
 
 
 def test_create_reservation_maps_conflict_to_409(reservation_client, monkeypatch):
@@ -213,6 +241,27 @@ def test_acknowledge_resolved_alert_maps_conflict_to_409(
     assert res.status_code == 409
 
 
+def test_acknowledge_broadcasts_the_updated_alert(alert_client, monkeypatch):
+    sent = []
+
+    import app as backend_app
+
+    class FakeManager:
+        async def broadcast(self, data):
+            sent.append(data)
+
+    monkeypatch.setattr(backend_app, "manager", FakeManager())
+
+    updated = {**_alert(), "status": "acknowledged"}
+    monkeypatch.setattr(alerts_routes, "acknowledge_alert", lambda _: updated)
+
+    res = alert_client.post("/alerts/4/acknowledge")
+
+    assert res.status_code == 200
+    assert res.json() == updated
+    assert sent == [{"type": "alert", **updated}]
+
+
 def test_thresholds_endpoint(alert_client):
     res = alert_client.get("/alerts/thresholds")
 
@@ -251,3 +300,34 @@ def test_camera_heartbeat_validates_status(camera_client):
     )
 
     assert res.status_code == 400
+
+
+def test_camera_heartbeat_broadcasts_health(camera_client, monkeypatch):
+    sent = []
+
+    import app as backend_app
+
+    class FakeManager:
+        async def broadcast(self, data):
+            sent.append(data)
+
+    monkeypatch.setattr(backend_app, "manager", FakeManager())
+    monkeypatch.setattr(
+        cameras_routes,
+        "register_heartbeat",
+        lambda camera_id, payload: {
+            "id": camera_id,
+            "health": {"status": "online"},
+        },
+    )
+
+    res = camera_client.post(
+        "/cameras/wide/heartbeat",
+        json={"status": "running"},
+    )
+
+    assert res.status_code == 200
+    assert sent == [{
+        "type": "camera_health",
+        "camera": {"id": "wide", "health": {"status": "online"}},
+    }]

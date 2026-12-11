@@ -1,7 +1,10 @@
 # Frontend handoff — Data-2
 
-The frontend was **not modified**. Existing dashboard behavior is preserved.
-This document lists optional integrations the frontend team can add.
+The backend work did **not** modify frontend-owned files. The dashboard merged
+in PR #12 (`fea328b`) already contains reservations, alerts, cameras, and plan
+heatmaps; the backend response/WebSocket shapes below were checked against that
+dashboard's normalizers (`src/dashboard/src/lib/service.ts`,
+`src/dashboard/src/lib/heatmap.ts`) and match them.
 
 ## No breaking changes
 
@@ -11,7 +14,8 @@ This document lists optional integrations the frontend team can add.
   `/heatmap`) keep their response shapes. Additive fields are ignored by the
   current normalizers.
 - `/ws/live` still emits `occupancy`, `room_count`, `table`, and `forecast`.
-  New `table_service` and `alert` messages can be ignored.
+  Additional `table_service`, `alert`, `reservation`, `camera_health`, and
+  `heatmap` messages are additive; unknown types are ignored safely.
 - `GET /cameras/{camera_id}/snapshot` already matches
   `VITE_SNAPSHOT_URL` / the default template in `src/dashboard/src/config.ts`.
   It serves an existing file and returns 404 if none is available.
@@ -75,6 +79,8 @@ Create body:
 
 - `start_at`/`end_at` are ISO-8601. Naive datetimes are interpreted in
   `VENUE_TIMEZONE` (default UTC).
+- `from`/`to` return reservations that **overlap** the window
+  (`end_at >= from` and `start_at <= to`), not only ones starting inside it.
 - Overlapping active reservations return **409**.
 - Invalid table/party/status transitions return **400**; unknown IDs return
   **404**.
@@ -125,8 +131,11 @@ Alert object:
 
 ```ts
 // useLive.ts — optional additions; unknown types are already ignored.
-if (m.type === "alert") notifyServiceAlert(m);
+if (m.type === "alert") mergeAlert(m);            // alert fields are at the top level
 if (m.type === "table_service") refreshTableService(m.table_id);
+if (m.type === "reservation") refetchReservations();
+if (m.type === "camera_health") patchCamera(m.camera);
+// "heatmap" only says a window was saved; the heatmap page may ignore it or refetch.
 ```
 
 `table_service` shape:
@@ -147,6 +156,24 @@ if (m.type === "table_service") refreshTableService(m.table_id);
   }
 }
 ```
+
+Other additive messages:
+
+```json
+{ "type": "alert", "id": 7, "table_id": "T1", "session_id": 3, "alert_type": "greeting_delay",
+  "status": "open", "created_at": "...", "acknowledged_at": null, "resolved_at": null, "metadata": {} }
+
+{ "type": "reservation", "action": "created|updated|cancelled", "reservation": { "...": "..." } }
+
+{ "type": "camera_health", "camera": { "...": "the same object as GET /cameras/{id}" } }
+
+{ "type": "heatmap", "camera_id": "wide", "space": "plan", "plan_id": "demo_restaurant_1",
+  "grid": [24, 16], "window_s": 60, "window_start": "...", "cells_count": 42 }
+```
+
+All of these are sent after the database transaction commits. A duplicate event
+(`status: "duplicate"`) is not re-broadcast. Alert acknowledge/resolve actions
+also broadcast the updated alert so other open dashboards stay in sync.
 
 ## Heatmap notes
 

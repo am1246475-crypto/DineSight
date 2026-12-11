@@ -175,3 +175,21 @@ def test_heatmap_grid_is_width_height():
 
     with pytest.raises(ValueError):
         db._validate_heatmap({"grid": [24, 16], "cells": [[24, 0, 1]]})
+
+
+def test_demo_floor_plan_seed_validates_before_writing(monkeypatch):
+    from src.backend import seed_demo_floor_plan as seed
+
+    def must_not_run():
+        raise AssertionError("database must not be touched")
+
+    monkeypatch.setattr(seed, "_test_url", must_not_run)
+
+    with pytest.raises(ValueError, match="slug"):
+        seed.seed("bad slug", "Demo", 24, 16, 0.5)
+
+    with pytest.raises(ValueError, match="must be > 0"):
+        seed.seed("demo", "Demo", 0, 16, 0.5)
+
+    with pytest.raises(ValueError, match="must be > 0"):
+        seed.seed("demo", "Demo", 24, 16, 0)

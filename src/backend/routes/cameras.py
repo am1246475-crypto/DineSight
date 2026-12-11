@@ -62,12 +62,24 @@ def read_camera(camera_id: str):
 
 
 @router.post("/{camera_id}/heartbeat")
-def camera_heartbeat(camera_id: str, payload: HeartbeatPayload):
+async def camera_heartbeat(camera_id: str, payload: HeartbeatPayload):
     try:
-        return register_heartbeat(
+        camera = register_heartbeat(
             camera_id,
             payload.model_dump(exclude_none=True),
         )
+        try:
+            from app import manager  # late import avoids a circular import
+
+            await manager.broadcast({
+                "type": "camera_health",
+                "camera": camera,
+            })
+        except Exception:
+            logger.warning(
+                "camera WebSocket broadcast failed", exc_info=True
+            )
+        return camera
     except ValueError as exc:
         raise _bad_request(exc) from exc
     except Exception as exc:

@@ -1,0 +1,142 @@
+# SYNTHETIC FLOOR PLAN — TEST DATA ONLY
+#
+# This file is NOT a measured restaurant floor plan. Every coordinate below is
+# an arbitrary value in abstract "synthetic units" (synthetic_u), chosen so the
+# plan-space heatmap pipeline can be exercised without real measurements.
+#
+# Do not convert these numbers to metres, do not use them for real-world
+# spatial analysis, and do not use this fixture for production decisions.
+#
+# The plan grid is size / grid_cell = 240 / 5 by 160 / 5 = 48 x 32 cells.
+#
+# Camera reference points are image-pixel -> synthetic-plan correspondences.
+# The homography is solved from the "fit" points; the "holdout" point is only
+# used for validation. The two cameras below intentionally use different frame
+# sizes and different camera-to-plan mappings.
+
+schema_version: 1
+synthetic: true
+units: synthetic_u
+
+plan_id: synthetic_demo_plan
+name: "Synthetic Demo Plan (not real measurements)"
+disclaimer: >
+  Synthetic calibration for pipeline testing only. Coordinates are abstract
+  synthetic units, not metres. This is not a measured floor plan and has no
+  real-world spatial accuracy.
+
+# Synthetic floor-plan extent in synthetic units.
+size: [240, 160]
+grid_cell: 5
+max_reprojection_error_units: 0.5
+
+# Tables are owned by this synthetic camera configuration.
+table_camera_id: wide
+
+cameras:
+  - camera_id: wide
+    image_size: [640, 360]
+    reference_points:
+      - point_id: wide_plan_nw
+        image: [50, 25]
+        plan: [0, 0]
+        role: fit
+      - point_id: wide_plan_ne
+        image: [616.666667, 41.666667]
+        plan: [240, 0]
+        role: fit
+      - point_id: wide_plan_se
+        image: [633.333333, 333.333333]
+        plan: [240, 160]
+        role: fit
+      - point_id: wide_plan_sw
+        image: [25, 316.666667]
+        plan: [0, 160]
+        role: fit
+      - point_id: wide_plan_mid_holdout
+        image: [343.583388, 225.046844]
+        plan: [125, 107.5]
+        role: holdout
+
+  - camera_id: entrance
+    image_size: [640, 480]
+    reference_points:
+      - point_id: entrance_plan_nw
+        image: [40, 30]
+        plan: [0, 0]
+        role: fit
+      - point_id: entrance_plan_ne
+        image: [610, 45]
+        plan: [240, 0]
+        role: fit
+      - point_id: entrance_plan_se
+        image: [620, 450]
+        plan: [240, 160]
+        role: fit
+      - point_id: entrance_plan_sw
+        image: [25, 430]
+        plan: [0, 160]
+        role: fit
+      - point_id: entrance_holdout
+        image: [320.929898, 434.696992]
+        plan: [120, 158]
+        role: holdout
+
+# Stable table IDs match the existing camera/table ownership convention (T1-T6).
+# plan_polygon is in synthetic units; image_polygon_normalized is the matching
+# 0..1 camera-frame polygon for the `wide` camera, useful when writing the
+# existing restaurant_tables.polygon column in a disposable test database.
+tables:
+  - table_id: T1
+    seats: 2
+    zone: window
+    plan_polygon: [[20, 20], [60, 20], [60, 50], [20, 50]]
+    image_polygon_normalized:
+      [[0.148229, 0.168460], [0.297465, 0.176200], [0.293381, 0.322046], [0.142182, 0.314301]]
+  - table_id: T2
+    seats: 4
+    zone: window
+    plan_polygon: [[80, 20], [120, 20], [120, 50], [80, 50]]
+    image_polygon_normalized:
+      [[0.372009, 0.180067], [0.520950, 0.187792], [0.519802, 0.333644], [0.368905, 0.325914]]
+  - table_id: T3
+    seats: 4
+    zone: window
+    plan_polygon: [[140, 20], [180, 20], [180, 50], [140, 50]]
+    image_polygon_normalized:
+      [[0.595347, 0.191651], [0.743995, 0.199361], [0.745771, 0.345218], [0.595175, 0.337504]]
+  - table_id: T4
+    seats: 2
+    zone: center
+    plan_polygon: [[30, 90], [80, 90], [80, 125], [30, 125]]
+    image_polygon_normalized:
+      [[0.172361, 0.516762], [0.364637, 0.526440], [0.360776, 0.707854], [0.165449, 0.698179]]
+  - table_id: T5
+    seats: 4
+    zone: center
+    plan_polygon: [[100, 90], [150, 90], [150, 125], [100, 125]]
+    image_polygon_normalized:
+      [[0.441456, 0.530307], [0.633276, 0.539962], [0.633668, 0.721371], [0.438812, 0.711719]]
+  - table_id: T6
+    seats: 6
+    zone: back
+    plan_polygon: [[170, 90], [220, 90], [220, 125], [170, 125]]
+    image_polygon_normalized:
+      [[0.709913, 0.543820], [0.901279, 0.553453], [0.905904, 0.734856], [0.711517, 0.725227]]
+
+entrance:
+  point_id: main_entrance
+  plan_point: [120, 158]
+  width: 24
+
+walls:
+  - wall_id: north_wall
+    plan_polyline: [[0, 0], [240, 0]]
+  - wall_id: east_wall
+    plan_polyline: [[240, 0], [240, 160]]
+  - wall_id: south_wall
+    plan_polyline: [[240, 160], [0, 160]]
+  - wall_id: west_wall
+    plan_polyline: [[0, 160], [0, 0]]
+  - wall_id: room_divider
+    plan_polyline: [[0, 70], [240, 70]]
