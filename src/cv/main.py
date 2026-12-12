@@ -624,8 +624,23 @@ def draw_all_overlay(
 
 
 
-def draw_heatmap_overlay(frame, heatmap: HeatmapAggregator) -> None:
-    """Draw live heatmap cells onto the video frame (full-frame in image mode, inset in plan mode)."""
+def draw_heatmap_overlay(
+    frame,
+    heatmap: HeatmapAggregator,
+    camera_heatmap: Optional[CameraViewDensityHeatmap] = None,
+) -> None:
+    """Draw a smooth camera-view heatmap, or the plan-space inset.
+
+    Image mode is rendered from the pixel-space density map: Gaussian
+    footpoints, Gaussian blur, colormap, and soft alpha blending. Plan mode
+    intentionally keeps the existing plan-grid inset because it is a different
+    coordinate system and event contract.
+    """
+    if getattr(heatmap, "space", "image") == "image":
+        if camera_heatmap is not None:
+            camera_heatmap.apply(frame)
+        return
+
     h, w = frame.shape[:2]
     gw, gh = int(heatmap.grid_width), int(heatmap.grid_height)
     if gw <= 0 or gh <= 0 or not heatmap.cell_visits:
@@ -641,35 +656,29 @@ def draw_heatmap_overlay(frame, heatmap: HeatmapAggregator) -> None:
 
     norm = (grid / max_v * 255.0).astype(np.uint8)
 
-    if getattr(heatmap, "space", "image") == "plan":
-        inset_w = min(240, max(120, w // 3))
-        inset_h = max(80, int(round(inset_w * (gh / gw))))
-        if inset_h > h - 40:
-            inset_h = max(80, h - 40)
-            inset_w = max(80, int(round(inset_h * (gw / gh))))
-        x0, y0 = w - inset_w - 10, h - inset_h - 10
-        heat_small = cv2.resize(norm, (inset_w, inset_h), interpolation=cv2.INTER_NEAREST)
-        heat_color = cv2.applyColorMap(heat_small, cv2.COLORMAP_JET)
-        bg = np.full((inset_h, inset_w, 3), 25, dtype=np.uint8)
-        mask = (heat_small > 0)[..., None]
-        panel = np.where(mask, heat_color, bg)
-        cv2.rectangle(frame, (x0 - 2, y0 - 20), (x0 + inset_w + 2, y0 + inset_h + 2), (20, 20, 20), -1)
-        cv2.putText(
-            frame,
-            f"PLAN HEATMAP ({len(heatmap.cell_visits)} cells)",
-            (x0 + 2, y0 - 5),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.42,
-            (255, 255, 255),
-            1,
-        )
-        frame[y0 : y0 + inset_h, x0 : x0 + inset_w] = panel
-    else:
-        heat = cv2.resize(norm, (w, h), interpolation=cv2.INTER_NEAREST)
-        heat_color = cv2.applyColorMap(heat, cv2.COLORMAP_JET)
-        mask = (heat > 0)[..., None]
-        blended = cv2.addWeighted(frame, 0.55, heat_color, 0.45, 0)
-        np.copyto(frame, blended, where=mask)
+    inset_w = min(240, max(120, w // 3))
+    inset_h = max(80, int(round(inset_w * (gh / gw))))
+    if inset_h > h - 40:
+        inset_h = max(80, h - 40)
+        inset_w = max(80, int(round(inset_h * (gw / gh))))
+    x0, y0 = w - inset_w - 10, h - inset_h - 10
+    heat_small = cv2.resize(norm, (inset_w, inset_h), interpolation=cv2.INTER_NEAREST)
+    heat_color = cv2.applyColorMap(heat_small, cv2.COLORMAP_JET)
+    bg = np.full((inset_h, inset_w, 3), 25, dtype=np.uint8)
+    mask = (heat_small > 0)[..., None]
+    panel = np.where(mask, heat_color, bg)
+    cv2.rectangle(frame, (x0 - 2, y0 - 20), (x0 + inset_w + 2, y0 + inset_h + 2), (20, 20, 20), -1)
+    cv2.putText(
+        frame,
+        f"PLAN HEATMAP ({len(heatmap.cell_visits)} cells)",
+        (x0 + 2, y0 - 5),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.42,
+        (255, 255, 255),
+        1,
+    )
+    frame[y0 : y0 + inset_h, x0 : x0 + inset_w] = panel
+
 
 def draw_service_overlay(frame, service_monitor, ts) -> None:
     """Optional debug-only overlay; it never changes service event decisions."""
@@ -1291,6 +1300,21 @@ def main() -> None:
         calibration=calibration,
     )
 
+    # The camera-view heatmap is purely visual: it lives in image pixels and
+    # does not affect the HeatmapAggregator event/grid contract.
+    render_heatmap = bool(args.show_heatmap or args.heatmap_snapshot)
+    camera_heatmap: Optional[CameraViewDensityHeatmap] = None
+    if render_heatmap and args.heatmap_space == "image":
+        camera_heatmap = CameraViewDensityHeatmap(
+            sigma=args.heatmap_sigma,
+            footpoint_radius=args.heatmap_footpoint_radius,
+            opacity=args.heatmap_opacity,
+            decay_per_second=args.heatmap_decay,
+            min_confidence=args.heatmap_min_confidence,
+            blur_sigma=args.heatmap_blur_sigma,
+            colormap=args.heatmap_colormap,
+        )
+
     print("[init] loading detector ...")
     load_model(args.weights)
     tracker = Tracker(device=args.device, with_reid=args.with_reid)
@@ -1400,6 +1424,7 @@ def main() -> None:
     last_ts = None
     calibration_size_checked = False
     last_heartbeat_at = 0.0
+    snapshot_frame: Optional[np.ndarray] = None
     try:
         while True:
             ok, frame = source.read()
@@ -1546,7 +1571,7 @@ def main() -> None:
                 emit_worker_heartbeat(source, args.camera_id, fps_ema)
                 last_heartbeat_at = time.time()
 
-            if args.show or args.out_video:
+            if args.show or args.out_video or args.heatmap_snapshot:
                 if args.mode == "all":
                     draw_all_overlay(frame, tracks, counter, monitor, room, fps_ema, ts)
                 elif monitor is not None:
@@ -1562,10 +1587,19 @@ def main() -> None:
                         zone=staff_clf.staff_zone,
                         customer_zone=staff_clf.customer_zone,
                     )
-                if args.show_heatmap:
-                    draw_heatmap_overlay(frame, heatmap)
+                if render_heatmap:
+                    if camera_heatmap is not None:
+                        camera_heatmap.update_tracks(
+                            tracks,
+                            frame_width,
+                            frame_height,
+                            timestamp=ts,
+                        )
+                    draw_heatmap_overlay(frame, heatmap, camera_heatmap)
                 if service_monitor is not None:
                     draw_service_overlay(frame, service_monitor, ts)
+                if args.heatmap_snapshot:
+                    snapshot_frame = frame.copy()
                 if args.out_video:
                     if writer is None:
                         h, w = frame.shape[:2]
@@ -1601,6 +1635,17 @@ def main() -> None:
         source.close()
         if writer is not None:
             writer.release()
+        if args.heatmap_snapshot:
+            if snapshot_frame is None:
+                print("[heatmap] snapshot skipped: no frames were processed")
+            else:
+                saved = cv2.imwrite(args.heatmap_snapshot, snapshot_frame)
+                if saved:
+                    print(f"[heatmap] snapshot saved to {args.heatmap_snapshot}")
+                else:
+                    print(
+                        f"[heatmap] snapshot failed to write {args.heatmap_snapshot}"
+                    )
         if args.show:
             cv2.destroyAllWindows()
         if monitor is not None and last_ts is not None:

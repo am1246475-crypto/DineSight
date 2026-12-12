@@ -758,7 +758,10 @@ class CameraViewDensityHeatmap:
         if level <= 0:
             return np.zeros_like(density, dtype=np.float32)
 
-        normalized = np.clip(density / level, 0.0, 1.0)
+        # Soft saturation: strictly increasing and asymptotic, so a hot
+        # footpoint never produces a flat clipped plateau.
+        scaled = density / level
+        normalized = 1.0 - np.exp(-1.5 * scaled)
 
         threshold = self.display_threshold
         if threshold > 0:

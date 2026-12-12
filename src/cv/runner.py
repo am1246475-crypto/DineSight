@@ -38,6 +38,9 @@ _ALLOWED_CV_KEYS = {
     "service_corridor", "room", "room_file", "count_window", "count_interval",
     "stable_frames", "door_timeout", "outside", "door", "inside", "anchor",
     "table", "table_ids", "show", "out_video", "realtime", "loop",
+    "show_heatmap", "heatmap_sigma", "heatmap_footpoint_radius",
+    "heatmap_blur_sigma", "heatmap_opacity", "heatmap_decay",
+    "heatmap_min_confidence", "heatmap_colormap", "heatmap_snapshot",
 }
 
 
